@@ -263,7 +263,7 @@ the same signatures on both (section 1, "Unchanged"), v2 handles units recorded 
 storage layout is compatible (section 2). An attestation in the same block before the upgrade is a v1 unit; one after
 it is a v2 unit.
 
-**Keys.** Only steps 2 and 5 sign. Steps 0, 1, 3 and 6 read the chain through an RPC URL and use no key: run them
+**Keys.** Only steps 2 and 5 sign (step 2 through `--network`, which needs both `PRIVATE_KEY_*` variables to resolve). Steps 0, 1, 3 and 6 read the chain through an RPC URL and use no key: run them
 without `--network`, and leave `PRIVATE_KEY_DEPLOYER` / `PRIVATE_KEY_WATCHER` unset (Hardhat resolves those
 configuration variables only for `--network amoy|celo|polygon`).
 
@@ -310,9 +310,12 @@ configuration variables only for `--network amoy|celo|polygon`).
    # = npx hardhat run scripts/deploy-registry-v2-impl.ts --network amoy
    ```
 
-   It signs with `PRIVATE_KEY_DEPLOYER` (the network's first account), refuses unless the RPC reports the network's
-   chain id (Amoy 80002, Celo 42220, Polygon 137) and the working tree is clean (`ALLOW_DIRTY=1` overrides, never for
-   production), deploys `EnergyRegistry` with the repo's compiler settings (solc 0.8.28, optimizer 200 runs, `viaIR`,
+   It signs with `PRIVATE_KEY_DEPLOYER` (the network's first account). `hardhat.config.ts` lists
+   `PRIVATE_KEY_DEPLOYER` and `PRIVATE_KEY_WATCHER` as the network's accounts, so both configuration variables must
+   resolve for `--network`, although only the first signs. It refuses unless the RPC reports the network's chain id
+   (Amoy 80002, Celo 42220, Polygon 137) and the working tree is clean; untracked `registry-snapshot-*.json` files
+   (step 1) do not count. `ALLOW_DIRTY=1` is accepted on Amoy only and prints a warning that the bytecode does not
+   match the printed commit; Celo and Polygon refuse it. It deploys `EnergyRegistry` with the repo's compiler settings (solc 0.8.28, optimizer 200 runs, `viaIR`,
    `cancun`; no constructor arguments) and prints the source commit, the implementation address, the deploy
    transaction and the verify command, `npx hardhat verify --network <network> <implementation>` (needs
    `ETHERSCAN_API_KEY`). Run that command. It never touches the proxy.
