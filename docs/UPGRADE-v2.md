@@ -32,8 +32,8 @@ Totals above `type(uint192).max` revert with `EnergyValueTooLarge(energyWh)`.
 - Duplicate detection keeps v1's errors: `PeriodAlreadyAttested(projectId, from, to)` when the current
   attestation at `fromTimestamp` has the same `toTimestamp` (from its record, or from the v1 map for v1
   attestations), otherwise `PeriodStartAlreadyAttested(projectId, from)`.
-- `getAttestedPeriodUID(projectId, from, to)` works for v1 and v2 attestations and never returns a replaced UID
-  (sole exception: a v1 UID reused in a cycle by a directly authorized resolver, see [Legacy UIDs](#legacy-uids)).
+- `getAttestedPeriodUID(projectId, from, to)` works for v1 and v2 attestations and never returns a replaced UID,
+  as long as UIDs are unique (see [Legacy UIDs](#legacy-uids) for what a directly authorized resolver can break).
 
 **Record write guards.** Before writing a record (new attestation or replacement) the registry rejects:
 `toTimestamp <= fromTimestamp` (`InvalidPeriod(from, to)`: a record with `toTimestamp = 0` would be invisible,
@@ -45,30 +45,37 @@ they protect the registry from a non-standard or directly authorized resolver. U
 so reusing a v1 UID is not detected (see [Legacy UIDs](#legacy-uids)).
 
 <a id="legacy-uids"></a>
-**Legacy UIDs and a directly authorized resolver (documented limit).** Only a resolver the registry owner
-authorizes directly can hit this; the deployed resolver passes EAS UIDs, which are unique, so it never reuses a UID.
-Self-replacement (`newUid == oldUid`) is rejected for every UID (`ReplacementUidEqualsOld`). Because v1 UIDs have
-no record, such a resolver could still:
+**Legacy UIDs and a directly authorized resolver (documented limit).** The registry detects UID reuse only for
+UIDs that have a v2 record (`AttestationRecordExists`), plus self-replacement for every UID
+(`ReplacementUidEqualsOld`). UIDs recorded by v1 have no record, so a resolver the registry owner authorizes
+directly can reuse a v1 UID, and that breaks the properties that rest on UID uniqueness: "`getAttestedPeriodUID`
+never returns a replaced UID", "`getReplacementUID` of the current attestation is `bytes32(0)`", and "a period
+resolves to its current attestation". This is inside the trust model (only the owner can authorize such a
+resolver; every write emits an event). The deployed resolver cannot do it: it passes EAS UIDs, which are unique.
 
-- **build a cycle A→B→A** (A a v1 UID): replace A with B, then B with A. A is the current attestation of its
-  period again, so `getAttestedPeriodUID` returns A although A is replaced, `getReplacementUID(A)` = B and
-  `getReplacementUID(B)` = A (the chain loops; an indexer that follows replacement chains must stop at a UID it
-  has already seen), and the period can no longer be corrected (`AttestationAlreadyReplaced(A)`);
-- **reuse a v1 UID for a different period**, either as the UID of a new attestation or as `newUid` in a
-  replacement of another period: the UID gets a record for the new period, so the v1 period it belonged to no
-  longer resolves (`getAttestedPeriodUID` returns `bytes32(0)` for it) while `getAttestedPeriodStartUID` keeps
-  returning the reused UID (the period start stays occupied). That v1 period can then neither be replaced
-  (`AttestationNotFound`) nor attested again (`PeriodStartAlreadyAttested`).
+Known cases (examples, **not an exhaustive list**; each is pinned by a test in `test/RegistryUpgrade.test.ts`):
 
-This is inside the trust model (only the owner can authorize such a resolver; every write emits an event) and is
-pinned by tests in `test/RegistryUpgrade.test.ts`. Why the remaining cases are not guarded:
+- **Cycle A→B→A** (A a v1 UID): replace A with B, then B with A. A is current again, so `getAttestedPeriodUID`
+  returns A although `getReplacementUID(A)` = B, and `getReplacementUID(B)` = A (the chain loops). The period can
+  no longer be corrected (`AttestationAlreadyReplaced(A)`).
+- **Reuse of a current v1 UID for a different period**, as the UID of a new attestation or as `newUid` in a
+  replacement of another period: the v1 period it belonged to no longer resolves (`getAttestedPeriodUID` returns
+  `bytes32(0)`) while `getAttestedPeriodStartUID` keeps returning the reused UID (the start stays occupied); that
+  period can then neither be replaced (`AttestationNotFound`) nor attested again (`PeriodStartAlreadyAttested`).
+- **Reuse of an already-replaced v1 UID** (A replaced by B in v1) for a different period: the new period's current
+  UID is A, a replaced UID (`getReplacementUID(A)` = B), and it can no longer be corrected
+  (`AttestationAlreadyReplaced(A)`); A's original period still resolves to B.
 
-- Reusing a v1 UID for another period cannot be detected with a single read: the v1 map is keyed by period
-  `(projectId, from, to)`, not by UID, so it would need a UID-keyed index of all v1 attestations, which v1 never
-  wrote and which cannot be built on-chain without a backfill.
-- The cycle could be blocked by rejecting a `newUid` that was already replaced, i.e. one extra cold read of
-  `_replacedBy[newUid]` (2,100 gas) on every replacement. It was deliberately **not** added: the deployed resolver
-  cannot produce a cycle, and the cost would fall on every legitimate replacement.
+**For indexers:** treat these properties as guaranteed only for attestations recorded through the deployed
+resolver and for UIDs with a v2 record. A consumer that follows replacement chains must stop at a UID it has
+already seen.
+
+**Why there is no guard.** No single storage read detects a v1 UID in general: the v1 map is keyed by period
+`(projectId, from, to)`, not by UID, so catching every reuse would need a UID-keyed index of all v1 attestations,
+which v1 never wrote and which cannot be built on-chain without a backfill. A cold read of `_replacedBy[uid]`
+(2,100 gas) would catch the variants that involve an already-replaced UID (the cycle and the third case), but it
+would have to run on every attestation and every replacement, for cases the deployed resolver cannot produce. It
+was deliberately **not** added.
 
 **Legacy units with an empty or inverted period.** v1 did not check `toTimestamp > fromTimestamp` in the registry.
 The deployed resolver always rejects such periods (`InvalidTimestamps()`: `toTimestamp` is derived as
@@ -175,6 +182,11 @@ End to end through the real EAS contracts (`EAS.attest` → resolver → registr
 | First attestation of a project | 31 | 1,252,873 | 1,255,508 | +2,635 |
 | New attestation (subsequent) | 31 | 1,201,617 | 1,204,252 | +2,635 |
 | Replacement | 31 | 1,325,435 | 1,345,646 | +20,211 |
+
+Absolute numbers can shift by a few gas between runs or environments: calldata such as the `refUID` of a
+replacement and the timestamps changes the count of non-zero bytes and the EAS cost. The v1-to-v2 deltas are the
+meaningful figures: both sides of a row submit the same readings and periods, the deltas have been stable across
+runs (±1 gas from calldata), and `test/Gas.test.ts` bounds them.
 
 Where the net deltas come from:
 

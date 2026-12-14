@@ -410,12 +410,13 @@ The registry owner is fully trusted. Its complete list of powers:
 
 Watchers are isolated from **each other**, not from the registry owner. Every write is an on-chain event, so a misuse is visible after the fact, but nothing in the contract prevents it. Recommendation for production: make the registry owner a multisig (e.g. a Gnosis Safe) behind a timelock (e.g. OpenZeppelin `TimelockController`), so upgrades and resolver (de)authorizations are announced on-chain and can be reviewed before they execute. The resolver owner (pause only) and the energy type admin should also be multisigs.
 
-**UIDs recorded by v1 and a directly authorized resolver.** The deployed resolver passes EAS UIDs, which are unique, so it can never reuse a UID. A resolver the owner authorizes directly (power 2) can. The registry rejects self-replacement (`newUid == oldUid`, `ReplacementUidEqualsOld`) for every UID and any reuse of a UID that has a v2 record (`AttestationRecordExists`). UIDs recorded by v1 have no record, so such a resolver could still:
+**UIDs recorded by v1 and a directly authorized resolver.** The registry detects UID reuse only for UIDs that have a v2 record (`AttestationRecordExists`), plus self-replacement for every UID (`ReplacementUidEqualsOld`). UIDs recorded by v1 have no record, so a resolver the owner authorizes directly (power 2) can reuse a v1 UID and break the properties that rest on UID uniqueness ("`getAttestedPeriodUID` never returns a replaced UID", "`getReplacementUID` of the current attestation is `bytes32(0)`", "a period resolves to its current attestation"). The deployed resolver cannot: it passes EAS UIDs, which are unique. Known cases (examples, not an exhaustive list):
 
-- build a cycle A→B→A (A a v1 UID): A becomes current again, so `getAttestedPeriodUID` returns A although `getReplacementUID(A)` = B and `getReplacementUID(B)` = A (the chain loops), and the period can no longer be corrected;
-- reuse a v1 UID for a different period (as a new attestation's UID or as `newUid` in a replacement of another period): the v1 period it belonged to no longer resolves (`getAttestedPeriodUID` returns `bytes32(0)`) while `getAttestedPeriodStartUID` keeps returning the reused UID (the start stays occupied), so that period can be neither replaced nor attested again.
+- a cycle A→B→A (A a v1 UID): A is current again although `getReplacementUID(A)` = B, and the chain loops;
+- reuse of a current v1 UID for a different period (new attestation or `newUid` of another period's replacement): the old period no longer resolves while `getAttestedPeriodStartUID` keeps returning the reused UID, and it can be neither replaced nor attested again;
+- reuse of an already-replaced v1 UID for a different period: the new period's current UID is a replaced UID.
 
-All of this is inside the trust model (only the owner can authorize such a resolver) and visible in events. Why it is not guarded: a v1 UID cannot be detected with a single read (the v1 map is keyed by period, not by UID, so catching reuse for another period would need a UID-keyed index of all v1 attestations, which does not exist); self-replacement is blocked for free by a pure comparison; the cycle could be blocked with one extra cold read of `_replacedBy[newUid]` (2,100 gas on every replacement), which was deliberately not added because the deployed resolver cannot produce a cycle. Details: [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md#legacy-uids).
+Indexers should treat these properties as guaranteed only for attestations recorded through the deployed resolver and for UIDs with a v2 record, and stop following a replacement chain at a UID already seen. All of this is inside the trust model and visible in events. Why there is no guard: no single read detects a v1 UID in general (the v1 map is keyed by period, not by UID); a cold read of `_replacedBy[uid]` (2,100 gas) would catch the replaced-UID variants but would have to run on every attestation and replacement, for cases the deployed resolver cannot produce, so it was deliberately not added. Details: [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md#legacy-uids).
 
 ### Role summary
 
@@ -1515,7 +1516,7 @@ Checks all files in `scripts/` and `test/`. Uses `typescript-eslint` with unused
 npx hardhat test
 ```
 
-265 tests covering:
+267 tests covering:
 
 **Core Attestation & Chain Enforcement:**
 
@@ -1569,7 +1570,7 @@ npx hardhat test
 - Watcher suspension matrix (including a project-transfer laundering attempt)
 - v1 → v2 upgrade of a populated proxy: every view unchanged, legacy duplicate/replacement/lookup behavior, storage-layout diff, OpenZeppelin `validateUpgrade`
 - Gas snapshot of v1 vs v2 through the real EAS contracts (`test/Gas.test.ts`)
-- Upgrade dry-run helpers: remote chain id over a mock JSON-RPC server, address lookup and empty overrides, `KNOWN_ATTESTATION` parsing, `MAX_IDS` (`test/DryRunLib.test.ts`)
+- Upgrade dry-run helpers: remote chain id over a mock JSON-RPC server (redirects refused), address lookup and empty overrides, `KNOWN_ATTESTATION` parsing, `MAX_IDS` (`test/DryRunLib.test.ts`)
 
 ---
 
