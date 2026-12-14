@@ -376,6 +376,42 @@ describe("Registry upgrade v1 -> v2", function () {
         .to.be.revertedWithCustomError(registry, "AttestationNotFound");
     });
 
+    it("documented limit: a directly authorized resolver can reuse v1 UIDs (no record, not detected)", async function () {
+      // Inside the trust model (owner-authorized resolver only); the deployed resolver uses unique EAS UIDs.
+      const { networkHelpers } = await hre.network.connect();
+      const l = await networkHelpers.loadFixture(legacyFixture);
+      const { registry, attester } = l.stack;
+      const r = registry.connect(l.directResolver);
+
+      // (a) self-replacement of a v1 unit: the period is stuck (X marked replaced by itself)
+      await r.recordReplacement(l.uidX, l.uidX, 1, 1180, 1240, 999n, 5n, attester.address, "", []);
+      expect(await registry.getReplacementUID(l.uidX)).to.equal(l.uidX);
+      expect(await registry.getAttestedPeriodUID(1, 1180, 1240)).to.equal(l.uidX);
+      await expect(r.recordReplacement(l.uidX, keccakId("fix"), 1, 1180, 1240, 5n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "AttestationAlreadyReplaced");
+    });
+
+    it("documented limit: cycle A(v1) -> B -> A and re-recording a v1 UID as a new attestation", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const l = await networkHelpers.loadFixture(legacyFixture);
+      const { registry, attester } = l.stack;
+      const r = registry.connect(l.directResolver);
+      // Cycle on uidC (v1, project 1 [1060,1180)): C -> B' -> C
+      const b2 = keccakId("B2");
+      await r.recordReplacement(l.uidC, b2, 1, 1060, 1180, 300n, 7n, attester.address, "", []);
+      await r.recordReplacement(b2, l.uidC, 1, 1060, 1180, 0n, 9n, attester.address, "", []);
+      expect(await registry.getReplacementUID(l.uidC)).to.equal(b2);
+      expect(await registry.getReplacementUID(b2)).to.equal(l.uidC); // getReplacementUID chain loops
+      await expect(r.recordReplacement(l.uidC, keccakId("fix"), 1, 1060, 1180, 9n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "AttestationAlreadyReplaced");
+
+      // Re-recording the v1 UID uidD (project 2 [5000,5060)) as the next attestation of project 2
+      await r.recordAttestation(l.uidD, 2, 5060, 5120, 1n, attester.address, "", []);
+      expect(await registry.getAttestedPeriodUID(2, 5000, 5060)).to.equal(ZeroHash); // v1 period no longer resolves
+      await expect(r.recordReplacement(l.uidD, keccakId("fix"), 2, 5000, 5060, 50n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "AttestationNotFound");
+    });
+
     it("a legacy unit with toTimestamp <= fromTimestamp (accepted by v1 from a direct resolver) cannot be replaced (InvalidPeriod)", async function () {
       const connection = await hre.network.connect();
       const stack = await deployStack(connection, "EnergyRegistryV1");
