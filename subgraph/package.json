@@ -1,13 +1,16 @@
 {
   "name": "energy-attestation-subgraph",
-  "version": "1.0.0",
+  "version": "0.0.6",
   "scripts": {
     "codegen": "graph codegen",
     "build": "graph build",
     "test": "graph test",
-    "deploy:amoy": "graph deploy --node https://api.studio.thegraph.com/deploy/ --deploy-key $GRAPH_DEPLOY_KEY energy-attestation-service-amoy",
-    "deploy:polygon": "graph deploy --node https://api.studio.thegraph.com/deploy/ --deploy-key $GRAPH_DEPLOY_KEY energy-attestation-service-polygon",
-    "deploy:celo": "graph deploy --node https://api.studio.thegraph.com/deploy/ --deploy-key $GRAPH_DEPLOY_KEY energy-attestation-service-celo"
+    "build:polygon": "graph build --network matic",
+    "build:celo": "graph build --network celo",
+    "build:amoy": "graph build --network polygon-amoy",
+    "deploy:amoy": "graph deploy --node https://api.studio.thegraph.com/deploy/ --deploy-key $GRAPH_DEPLOY_KEY --network polygon-amoy energy-attestation-service-amoy",
+    "deploy:polygon": "graph deploy --node https://api.studio.thegraph.com/deploy/ --deploy-key $GRAPH_DEPLOY_KEY --network matic energy-attestation-service-polygon",
+    "deploy:celo": "graph deploy --node https://api.studio.thegraph.com/deploy/ --deploy-key $GRAPH_DEPLOY_KEY --network celo energy-attestation-service-celo"
   },
   "dependencies": {
     "@graphprotocol/graph-ts": "^0.35.0"

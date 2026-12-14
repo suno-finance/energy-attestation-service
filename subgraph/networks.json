@@ -1,0 +1,20 @@
+{
+  "matic": {
+    "EnergyRegistry": {
+      "address": "0xA5B5f895091d79d1f099531cDB8cb896F17ec4C1",
+      "startBlock": 84975722
+    }
+  },
+  "celo": {
+    "EnergyRegistry": {
+      "address": "0xA5B5f895091d79d1f099531cDB8cb896F17ec4C1",
+      "startBlock": 63171252
+    }
+  },
+  "polygon-amoy": {
+    "EnergyRegistry": {
+      "address": "0x059D4655941204cf6aaC1cF578Aa9dc5D3ed6B39",
+      "startBlock": 35894534
+    }
+  }
+}

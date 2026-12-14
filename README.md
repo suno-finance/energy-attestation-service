@@ -1000,10 +1000,13 @@ Resolver address       unchanged      new address          unchanged
 
 The Energy Attestation Service subgraph indexes all `EnergyRegistry` events and exposes them via a GraphQL API, enabling dashboards and analytics without reading directly from the chain.
 
-**Endpoint (Polygon Amoy):**
-```
-https://api.studio.thegraph.com/query/119110/energy-attestation-service/version/latest
-```
+**Studio subgraphs** (one per network, all built from `subgraph/` with `subgraph/networks.json`):
+
+| Network | Graph network name | Studio slug | Start block |
+|---|---|---|---|
+| Polygon Mainnet | `matic` | `energy-attestation-service-polygon` | 84975722 |
+| Celo Mainnet | `celo` | `energy-attestation-service-celo` | 63171252 |
+| Polygon Amoy (testnet) | `polygon-amoy` | `energy-attestation-service-amoy` | 35894534 |
 
 ### Entities
 
@@ -1018,6 +1021,15 @@ https://api.studio.thegraph.com/query/119110/energy-attestation-service/version/
 | `ProjectAttester` | Per-project attester whitelist entries |
 | `WatcherAttester` | Watcher-wide attester whitelist entries |
 | `WatcherOwnershipTransfer` | Historical ownership transfer log |
+
+### Daily snapshots and replacements
+
+`DailyEnergySnapshot` buckets are **UTC days** (`id = <projectId>-<YYYY-MM-DD>` in UTC, `timestamp` = 00:00 UTC of that day).
+
+- **Readings.** Reading `i` of an attestation covers `[from + i·interval, from + (i+1)·interval)` with `interval = (toTimestamp − fromTimestamp) / readings.length`. Its whole value goes to the UTC day in which that interval **starts**; a reading is never split across days. A project in UTC−5 that reports daily readings from 05:00 UTC therefore gets one snapshot per local calendar day; with hourly readings, the local hours 19:00–23:59 (00:00–04:59 UTC) land on the next UTC date.
+- **Fallback.** If an attestation has no readings, or its readings do not sum to `energyWh` or do not fit the period, `energyWh` is spread over `[fromTimestamp, toTimestamp)` in proportion to the seconds in each UTC day. `toTimestamp` is exclusive, so a period ending at 00:00 UTC does not touch the next day. The shares always add up to `energyWh` exactly. The resolver always sends one reading per interval, so this path only guards against inconsistent data.
+- **Replacements.** `EnergyReplaced` carries the new readings. The subgraph subtracts the replaced attestation's own stored distribution (same period, `energyWh` and readings it was applied with), stores the new readings on the replacement attestation and applies them. Chains of replacements (A → B → C) stay exact. Project, watcher, energy type and protocol totals move by `newEnergyWh − oldEnergyWh`, as the registry accumulators do. Replacements do not count as new attestations.
+- **Invariants.** For every project: sum of daily snapshots = sum of the readings of its active (not replaced) attestations = sum of their `energyWh` = `Project.totalGeneratedWh` (or `totalConsumedWh`). `DailyEnergySnapshot.attestationCount` is the number of active attestations touching that day.
 
 ### Example queries
 
@@ -1076,10 +1088,23 @@ The subgraph source lives in `subgraph/`. After any contract change that modifie
 npm run compile          # recompile contracts
 npm run copy-abi         # copy fresh ABI to subgraph/abis/
 cd subgraph
+npm ci
 npm run codegen          # regenerate AssemblyScript types
 npm run build            # compile to WASM
-npm run deploy:amoy      # deploy to The Graph Studio
+npm test                 # Matchstick unit tests (graph test)
 ```
+
+Deploy to The Graph Studio (needs `GRAPH_DEPLOY_KEY`; the `--network` flag picks the address and start block from `networks.json` and rewrites `subgraph.yaml` in place, so discard that change afterwards with `git checkout subgraph.yaml`):
+
+```bash
+npm run deploy:polygon -- --version-label v0.0.6
+npm run deploy:celo    -- --version-label v0.0.6
+npm run deploy:amoy    -- --version-label v0.0.6
+```
+
+The version label follows the `// vX.Y.Z` header of `src/mapping.ts` and the `version` in `subgraph/package.json`.
+
+`tests/fixtures/uruaco-2024-01.ts` holds real Polygon events (one attestation and its replacement) and is generated read-only from public receipts with `node scripts/build-replay-fixture.mjs [rpcUrl]`.
 
 ---
 
