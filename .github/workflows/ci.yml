@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -26,3 +29,24 @@ jobs:
       - run: npm run compile
 
       - run: npm test
+
+  subgraph:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: subgraph
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: subgraph/package-lock.json
+
+      - run: npm ci
+
+      - run: npm run codegen
+
+      # One build per network so a wrong networks.json entry fails here, not at deploy time
+      - run: npm run build:polygon && npm run build:celo && npm run build:amoy
