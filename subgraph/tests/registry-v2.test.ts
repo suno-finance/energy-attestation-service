@@ -34,11 +34,6 @@ function n(v: i64): BigInt {
   return BigInt.fromI64(v);
 }
 
-let firstSuspensionId = "";
-function suspensionIdAt(i: i32): string {
-  return firstSuspensionId;
-}
-
 // Watcher 1 / project 1 (solar, 1000 Wh), watcher 2 (no project), watcher 3 / project 3 (consumer, 250 Wh)
 function seedSimple(): void {
   setupProject(1, 1, SOLAR);
@@ -195,10 +190,9 @@ describe("suspension and global totals", () => {
 
   test("a second suspension episode creates its own history entry", () => {
     suspend(1, "first");
-    firstSuspensionId = Watcher.load("1")!.activeSuspension!;
+    let firstId = Watcher.load("1")!.activeSuspension!;
     unsuspend(1);
     suspend(1, "second");
-    let firstId = suspensionIdAt(0);
     assert.stringEquals("second", Watcher.load("1")!.suspendedReason!);
     assert.bigIntEquals(n(400), protocol().totalGeneratedWh);
     let secondId = Watcher.load("1")!.activeSuspension!;
@@ -404,8 +398,8 @@ describe("timestamps beyond 2^63", () => {
     assert.bigIntEquals(n(100), generatedOn(1, JAN1_0500Z));
   });
 
-  test("a fallback period spanning absurdly many days is skipped: totals follow, no snapshot entity", () => {
-    attestRaw(1, uid(5), n(JAN1_0500Z), n(JAN1_0500Z + 5000000000), n(70), SOLAR);
+  test("a fallback period just over the 3660-day cap is skipped: totals follow, no snapshot entity", () => {
+    attestRaw(1, uid(5), n(JAN1_0500Z), n(JAN1_0500Z + 3661 * 86400), n(70), SOLAR);
     assert.bigIntEquals(n(70), protocol().totalGeneratedWh);
     assert.entityCount("DailyEnergySnapshot", 0);
   });
