@@ -17,3 +17,5 @@ junit.xml
 subgraph/build/
 subgraph/generated/
 subgraph/node_modules/
+subgraph/tests/.bin/
+subgraph/tests/.latest.json
