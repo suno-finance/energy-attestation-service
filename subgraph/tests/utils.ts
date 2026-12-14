@@ -3,16 +3,30 @@ import { newMockEvent } from "matchstick-as/assembly/index";
 import {
   EnergyAttested,
   EnergyReplaced,
+  EnergyTypeAdminTransferred,
+  EnergyTypeAdminTransferStarted,
   EnergyTypeRegistered,
   ProjectRegistered,
+  ProjectTransferred,
+  WatcherOwnershipTransferred,
+  WatcherOwnershipTransferStarted,
   WatcherRegistered,
+  WatcherSuspended,
+  WatcherUnsuspended,
 } from "../generated/EnergyRegistry/EnergyRegistry";
 import {
   handleEnergyAttested,
   handleEnergyReplaced,
+  handleEnergyTypeAdminTransferred,
+  handleEnergyTypeAdminTransferStarted,
   handleEnergyTypeRegistered,
   handleProjectRegistered,
+  handleProjectTransferred,
+  handleWatcherOwnershipTransferred,
+  handleWatcherOwnershipTransferStarted,
   handleWatcherRegistered,
+  handleWatcherSuspended,
+  handleWatcherUnsuspended,
 } from "../src/mapping";
 import { DailyEnergySnapshot } from "../generated/schema";
 import { timestampToDateString } from "../src/helpers";
@@ -159,4 +173,133 @@ export function snapshotTotal(projectId: i32, fromTimestamp: i64, toTimestamp: i
     total = total.plus(generated ? generatedOn(projectId, t) : consumedOn(projectId, t));
   }
   return total;
+}
+
+export const OTHER = "0x00000000000000000000000000000000000000c3";
+export const THIRD = "0x00000000000000000000000000000000000000d4";
+
+let nextLogIndex: i32 = 100;
+
+function mockEvent(): ethereum.Event {
+  let ev = newMockEvent();
+  // distinct logIndex per event so entities keyed by txHash-logIndex never collide
+  nextLogIndex += 1;
+  ev.logIndex = BigInt.fromI32(nextLogIndex);
+  ev.parameters = new Array();
+  return ev;
+}
+
+// Registers a watcher only (no project)
+export function registerWatcher(watcherId: i32): void {
+  let w = changetype<WatcherRegistered>(mockEvent());
+  w.parameters.push(param("watcherId", u(watcherId)));
+  w.parameters.push(param("name", ethereum.Value.fromString("watcher")));
+  w.parameters.push(param("owner", ethereum.Value.fromAddress(Address.fromString(OWNER))));
+  handleWatcherRegistered(w);
+}
+
+// Registers a project under an already registered watcher (energy type must exist for energyType != 0)
+export function registerProject(projectId: i32, watcherId: i32, energyType: i32): void {
+  let p = changetype<ProjectRegistered>(mockEvent());
+  p.parameters.push(param("projectId", u(projectId)));
+  p.parameters.push(param("watcherId", u(watcherId)));
+  p.parameters.push(param("name", ethereum.Value.fromString("project")));
+  p.parameters.push(param("energyType", u(energyType)));
+  handleProjectRegistered(p);
+}
+
+export function transferProject(projectId: i32, fromWatcherId: i32, toWatcherId: i32): void {
+  let ev = changetype<ProjectTransferred>(mockEvent());
+  ev.parameters.push(param("projectId", u(projectId)));
+  ev.parameters.push(param("fromWatcherId", u(fromWatcherId)));
+  ev.parameters.push(param("toWatcherId", u(toWatcherId)));
+  handleProjectTransferred(ev);
+}
+
+export function suspend(watcherId: i32, reason: string): void {
+  let ev = changetype<WatcherSuspended>(mockEvent());
+  ev.parameters.push(param("watcherId", u(watcherId)));
+  ev.parameters.push(param("reason", ethereum.Value.fromString(reason)));
+  handleWatcherSuspended(ev);
+}
+
+export function unsuspend(watcherId: i32): void {
+  let ev = changetype<WatcherUnsuspended>(mockEvent());
+  ev.parameters.push(param("watcherId", u(watcherId)));
+  handleWatcherUnsuspended(ev);
+}
+
+export function ownershipStarted(watcherId: i32, currentOwner: string, pendingOwner: string): void {
+  let ev = changetype<WatcherOwnershipTransferStarted>(mockEvent());
+  ev.parameters.push(param("watcherId", u(watcherId)));
+  ev.parameters.push(param("currentOwner", ethereum.Value.fromAddress(Address.fromString(currentOwner))));
+  ev.parameters.push(param("pendingOwner", ethereum.Value.fromAddress(Address.fromString(pendingOwner))));
+  handleWatcherOwnershipTransferStarted(ev);
+}
+
+export function ownershipTransferred(watcherId: i32, previousOwner: string, newOwner: string): void {
+  let ev = changetype<WatcherOwnershipTransferred>(mockEvent());
+  ev.parameters.push(param("watcherId", u(watcherId)));
+  ev.parameters.push(param("previousOwner", ethereum.Value.fromAddress(Address.fromString(previousOwner))));
+  ev.parameters.push(param("newOwner", ethereum.Value.fromAddress(Address.fromString(newOwner))));
+  handleWatcherOwnershipTransferred(ev);
+}
+
+export function adminStarted(currentAdmin: string, pendingAdmin: string): void {
+  let ev = changetype<EnergyTypeAdminTransferStarted>(mockEvent());
+  ev.parameters.push(param("currentAdmin", ethereum.Value.fromAddress(Address.fromString(currentAdmin))));
+  ev.parameters.push(param("pendingAdmin", ethereum.Value.fromAddress(Address.fromString(pendingAdmin))));
+  handleEnergyTypeAdminTransferStarted(ev);
+}
+
+export function adminTransferred(previousAdmin: string, newAdmin: string): void {
+  let ev = changetype<EnergyTypeAdminTransferred>(mockEvent());
+  ev.parameters.push(param("previousAdmin", ethereum.Value.fromAddress(Address.fromString(previousAdmin))));
+  ev.parameters.push(param("newAdmin", ethereum.Value.fromAddress(Address.fromString(newAdmin))));
+  handleEnergyTypeAdminTransferred(ev);
+}
+
+// Like attest/replace but with BigInt timestamps (for values beyond i64) and no readings
+export function attestRaw(
+  projectId: i32,
+  attestationUid: string,
+  fromTimestamp: BigInt,
+  toTimestamp: BigInt,
+  energyWh: BigInt,
+  energyType: i32
+): void {
+  let ev = changetype<EnergyAttested>(mockEvent());
+  ev.parameters.push(param("projectId", u(projectId)));
+  ev.parameters.push(param("uid", ethereum.Value.fromFixedBytes(Bytes.fromHexString(attestationUid))));
+  ev.parameters.push(param("fromTimestamp", ethereum.Value.fromUnsignedBigInt(fromTimestamp)));
+  ev.parameters.push(param("toTimestamp", ethereum.Value.fromUnsignedBigInt(toTimestamp)));
+  ev.parameters.push(param("energyWh", ethereum.Value.fromUnsignedBigInt(energyWh)));
+  ev.parameters.push(param("attester", ethereum.Value.fromAddress(Address.fromString(ATTESTER))));
+  ev.parameters.push(param("energyType", u(energyType)));
+  ev.parameters.push(param("metadataURI", ethereum.Value.fromString("")));
+  ev.parameters.push(param("readings", ethereum.Value.fromUnsignedBigIntArray(new Array<BigInt>())));
+  handleEnergyAttested(ev);
+}
+
+export function replaceRaw(
+  projectId: i32,
+  oldUid: string,
+  newUid: string,
+  fromTimestamp: BigInt,
+  toTimestamp: BigInt,
+  oldEnergyWh: BigInt,
+  newEnergyWh: BigInt
+): void {
+  let ev = changetype<EnergyReplaced>(mockEvent());
+  ev.parameters.push(param("projectId", u(projectId)));
+  ev.parameters.push(param("oldUid", ethereum.Value.fromFixedBytes(Bytes.fromHexString(oldUid))));
+  ev.parameters.push(param("newUid", ethereum.Value.fromFixedBytes(Bytes.fromHexString(newUid))));
+  ev.parameters.push(param("fromTimestamp", ethereum.Value.fromUnsignedBigInt(fromTimestamp)));
+  ev.parameters.push(param("toTimestamp", ethereum.Value.fromUnsignedBigInt(toTimestamp)));
+  ev.parameters.push(param("oldEnergyWh", ethereum.Value.fromUnsignedBigInt(oldEnergyWh)));
+  ev.parameters.push(param("newEnergyWh", ethereum.Value.fromUnsignedBigInt(newEnergyWh)));
+  ev.parameters.push(param("attester", ethereum.Value.fromAddress(Address.fromString(ATTESTER))));
+  ev.parameters.push(param("metadataURI", ethereum.Value.fromString("")));
+  ev.parameters.push(param("newReadings", ethereum.Value.fromUnsignedBigIntArray(new Array<BigInt>())));
+  handleEnergyReplaced(ev);
 }

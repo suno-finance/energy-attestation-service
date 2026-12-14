@@ -6,8 +6,12 @@ import {
   EnergyTypeRegistered,
   EnergyTypeRemoved,
   EnergyTypeAdminTransferred,
+  EnergyTypeAdminTransferStarted,
   WatcherRegistered,
   WatcherOwnershipTransferred,
+  WatcherOwnershipTransferStarted,
+  WatcherSuspended,
+  WatcherUnsuspended,
   ProjectRegistered,
   ProjectDeregistered,
   ProjectTransferred,
@@ -24,13 +28,26 @@ import {
   EnergyType,
   Watcher,
   WatcherOwnershipTransfer,
+  WatcherEnergyTypeTotal,
+  WatcherSuspension,
   Project,
   EnergyAttestation,
   ProjectAttester,
   WatcherAttester,
   DailyEnergySnapshot,
 } from "../generated/schema";
-import { loadOrCreateProtocol, timestampToDateString, dayStartTimestamp } from "./helpers";
+import {
+  loadOrCreateProtocol,
+  timestampToDateString,
+  dayStartTimestamp,
+  isSnapshotTimestamp,
+  applyEnergy,
+  addToGlobals,
+} from "./helpers";
+
+// Longest period the uniform fallback will spread day by day. The fallback loops once per UTC
+// day, and the registry accepts any uint64 period, so an absurd period must not stall indexing.
+const MAX_FALLBACK_DAYS: i64 = 3660;
 
 // ─── Resolvers ────────────────────────────────────────
 
@@ -82,6 +99,15 @@ export function handleEnergyTypeRemoved(event: EnergyTypeRemoved): void {
 export function handleEnergyTypeAdminTransferred(event: EnergyTypeAdminTransferred): void {
   let protocol = loadOrCreateProtocol();
   protocol.energyTypeAdmin = event.params.newAdmin;
+  protocol.pendingEnergyTypeAdmin = null;
+  protocol.save();
+}
+
+// v2: transferEnergyTypeAdmin only proposes. energyTypeAdmin changes on acceptEnergyTypeAdmin
+// (EnergyTypeAdminTransferred). A new proposal overwrites the previous one on-chain, so it does here.
+export function handleEnergyTypeAdminTransferStarted(event: EnergyTypeAdminTransferStarted): void {
+  let protocol = loadOrCreateProtocol();
+  protocol.pendingEnergyTypeAdmin = event.params.pendingAdmin;
   protocol.save();
 }
 
@@ -96,6 +122,13 @@ export function handleWatcherRegistered(event: WatcherRegistered): void {
   watcher.totalGeneratedWh = BigInt.fromI32(0);
   watcher.totalConsumedWh = BigInt.fromI32(0);
   watcher.projectCount = 0;
+  watcher.attestationCount = 0;
+  watcher.pendingOwner = null;
+  watcher.suspended = false;
+  watcher.suspendedReason = null;
+  watcher.suspendedAt = null;
+  watcher.activeSuspension = null;
+  watcher.energyTypeIds = [];
   watcher.createdAt = event.block.timestamp;
   watcher.createdAtBlock = event.block.number;
   watcher.save();
@@ -110,6 +143,7 @@ export function handleWatcherOwnershipTransferred(event: WatcherOwnershipTransfe
   let watcher = Watcher.load(watcherId);
   if (watcher == null) return;
   watcher.owner = event.params.newOwner;
+  watcher.pendingOwner = null;
   watcher.save();
 
   let transferId = event.transaction.hash.toHex() + "-" + event.logIndex.toString();
@@ -121,6 +155,92 @@ export function handleWatcherOwnershipTransferred(event: WatcherOwnershipTransfe
   transfer.blockNumber = event.block.number;
   transfer.txHash = event.transaction.hash;
   transfer.save();
+}
+
+// v2: transferWatcherOwnership only proposes; the owner changes on acceptWatcherOwnership
+// (WatcherOwnershipTransferred). A new proposal overwrites the previous one on-chain.
+export function handleWatcherOwnershipTransferStarted(event: WatcherOwnershipTransferStarted): void {
+  let watcher = Watcher.load(event.params.watcherId.toString());
+  if (watcher == null) return;
+  watcher.pendingOwner = event.params.pendingOwner;
+  watcher.save();
+}
+
+// ─── Watcher suspension (v2) ──────────────────────────
+//
+// A suspended watcher keeps all of its data: its own, its projects', attestations and daily
+// snapshots stay visible and keep tracking replacements. It is only taken OUT of the global
+// aggregates: Protocol.totalGeneratedWh / totalConsumedWh / totalAttestations and
+// EnergyType.totalGeneratedWh. There is no on-chain global accumulator, so this is subgraph-only.
+//   WatcherSuspended   -> subtract the watcher's current contribution from the globals.
+//   WatcherUnsuspended -> add its (then current) contribution back.
+//   while suspended    -> replacements move only watcher/project figures (see applyEnergy).
+// Events are applied in log order, so suspend/replace/unsuspend in one block or tx stay exact.
+// Protocol.totalWatchers / totalProjects count registrations and are not affected.
+
+function moveWatcherGlobals(watcher: Watcher, sign: i32): void {
+  let factor = BigInt.fromI32(sign);
+  let ids = watcher.energyTypeIds;
+  for (let i = 0; i < ids.length; i++) {
+    let byType = WatcherEnergyTypeTotal.load(watcher.id + "-" + ids[i]);
+    if (byType != null) addToGlobals(ids[i], byType.totalGeneratedWh.times(factor), 0);
+  }
+  addToGlobals(null, watcher.totalConsumedWh.times(factor), sign * watcher.attestationCount);
+}
+
+export function handleWatcherSuspended(event: WatcherSuspended): void {
+  let watcher = Watcher.load(event.params.watcherId.toString());
+  if (watcher == null) return;
+  if (watcher.suspended) {
+    log.warning("WatcherSuspended: watcher {} is already suspended; ignoring", [watcher.id]);
+    return;
+  }
+  moveWatcherGlobals(watcher, -1);
+
+  let suspensionId = event.transaction.hash.toHex() + "-" + event.logIndex.toString();
+  let suspension = new WatcherSuspension(suspensionId);
+  suspension.watcher = watcher.id;
+  suspension.reason = event.params.reason;
+  suspension.suspendedAt = event.block.timestamp;
+  suspension.suspendedAtBlock = event.block.number;
+  suspension.suspendedTxHash = event.transaction.hash;
+  suspension.unsuspendedAt = null;
+  suspension.unsuspendedAtBlock = null;
+  suspension.unsuspendedTxHash = null;
+  suspension.save();
+
+  watcher.suspended = true;
+  watcher.suspendedReason = event.params.reason;
+  watcher.suspendedAt = event.block.timestamp;
+  watcher.activeSuspension = suspensionId;
+  watcher.save();
+}
+
+export function handleWatcherUnsuspended(event: WatcherUnsuspended): void {
+  let watcher = Watcher.load(event.params.watcherId.toString());
+  if (watcher == null) return;
+  if (!watcher.suspended) {
+    log.warning("WatcherUnsuspended: watcher {} is not suspended; ignoring", [watcher.id]);
+    return;
+  }
+  moveWatcherGlobals(watcher, 1);
+
+  let suspensionId = watcher.activeSuspension;
+  if (suspensionId != null) {
+    let suspension = WatcherSuspension.load(suspensionId!);
+    if (suspension != null) {
+      suspension.unsuspendedAt = event.block.timestamp;
+      suspension.unsuspendedAtBlock = event.block.number;
+      suspension.unsuspendedTxHash = event.transaction.hash;
+      suspension.save();
+    }
+  }
+
+  watcher.suspended = false;
+  watcher.suspendedReason = null;
+  watcher.suspendedAt = null;
+  watcher.activeSuspension = null;
+  watcher.save();
 }
 
 // ─── Projects ─────────────────────────────────────────
@@ -174,13 +294,16 @@ export function handleProjectTransferred(event: ProjectTransferred): void {
   let toWatcher = Watcher.load(toWatcherId);
 
   if (fromWatcher != null && toWatcher != null) {
-    if (project.energyType != null) {
-      fromWatcher.totalGeneratedWh = fromWatcher.totalGeneratedWh.minus(project.totalGeneratedWh);
-      toWatcher.totalGeneratedWh = toWatcher.totalGeneratedWh.plus(project.totalGeneratedWh);
-    } else {
-      fromWatcher.totalConsumedWh = fromWatcher.totalConsumedWh.minus(project.totalConsumedWh);
-      toWatcher.totalConsumedWh = toWatcher.totalConsumedWh.plus(project.totalConsumedWh);
-    }
+    // Moves the project's figures between the two watchers. The registry forbids transfers from
+    // or to a suspended watcher; if the index ever sees one, applyEnergy still keeps the globals
+    // consistent (only non-suspended watchers count toward them).
+    let wh = project.energyType != null ? project.totalGeneratedWh : project.totalConsumedWh;
+    let zero = BigInt.fromI32(0);
+    applyEnergy(fromWatcher, project.energyType, zero.minus(wh), -project.attestationCount);
+    applyEnergy(toWatcher, project.energyType, wh, project.attestationCount);
+    // applyEnergy saved both entities; reload before the project count changes
+    fromWatcher = Watcher.load(fromWatcherId)!;
+    toWatcher = Watcher.load(toWatcherId)!;
     fromWatcher.projectCount = fromWatcher.projectCount - 1;
     toWatcher.projectCount = toWatcher.projectCount + 1;
     fromWatcher.save();
@@ -286,35 +409,14 @@ export function handleEnergyAttested(event: EnergyAttested): void {
   }
   project.save();
 
-  // Update watcher
-  let watcher = Watcher.load(project.watcher);
-  if (watcher != null) {
-    if (isGenerator) {
-      watcher.totalGeneratedWh = watcher.totalGeneratedWh.plus(event.params.energyWh);
-    } else {
-      watcher.totalConsumedWh = watcher.totalConsumedWh.plus(event.params.energyWh);
-    }
-    watcher.save();
-  }
-
-  // Update energy type accumulator
-  if (isGenerator) {
-    let energyType = EnergyType.load(event.params.energyType.toString());
-    if (energyType != null) {
-      energyType.totalGeneratedWh = energyType.totalGeneratedWh.plus(event.params.energyWh);
-      energyType.save();
-    }
-  }
-
-  // Update protocol
-  let protocol = loadOrCreateProtocol();
-  protocol.totalAttestations = protocol.totalAttestations + 1;
-  if (isGenerator) {
-    protocol.totalGeneratedWh = protocol.totalGeneratedWh.plus(event.params.energyWh);
-  } else {
-    protocol.totalConsumedWh = protocol.totalConsumedWh.plus(event.params.energyWh);
-  }
-  protocol.save();
+  // Update watcher, energy type and protocol totals. A suspended watcher (the registry rejects
+  // its new attestations, so this is defensive) stays out of the global aggregates.
+  applyEnergy(
+    Watcher.load(project.watcher),
+    isGenerator ? event.params.energyType.toString() : null,
+    event.params.energyWh,
+    1
+  );
 
   // Distribute energy across daily snapshots using actual readings when available
   distributeDailyEnergy(projectId, event.params.fromTimestamp, event.params.toTimestamp, event.params.energyWh, event.params.readings, isGenerator, true);
@@ -398,7 +500,11 @@ export function handleEnergyReplaced(event: EnergyReplaced): void {
     true
   );
 
-  // Accumulators mirror the registry exactly: total - oldEnergyWh + newEnergyWh (event values)
+  // Accumulators mirror the registry exactly: total - oldEnergyWh + newEnergyWh (event values).
+  // Since v2 the event's oldEnergyWh is the value the registry actually subtracted: the stored
+  // energyWh of the replaced unit, or the caller's argument for a legacy (pre-v2) unit that has
+  // no stored record. It is therefore always the right figure for the totals, even when it
+  // differs from the indexed attestation's energyWh (that only affects the warning below).
   let delta = event.params.newEnergyWh.minus(event.params.oldEnergyWh);
 
   if (project == null) {
@@ -412,31 +518,10 @@ export function handleEnergyReplaced(event: EnergyReplaced): void {
   }
   project.save();
 
-  let watcher = Watcher.load(project.watcher);
-  if (watcher != null) {
-    if (isGenerator) {
-      watcher.totalGeneratedWh = watcher.totalGeneratedWh.plus(delta);
-    } else {
-      watcher.totalConsumedWh = watcher.totalConsumedWh.plus(delta);
-    }
-    watcher.save();
-  }
-
-  if (energyTypeId != null) {
-    let energyType = EnergyType.load(energyTypeId!);
-    if (energyType != null) {
-      energyType.totalGeneratedWh = energyType.totalGeneratedWh.plus(delta);
-      energyType.save();
-    }
-  }
-
-  let protocol = loadOrCreateProtocol();
-  if (isGenerator) {
-    protocol.totalGeneratedWh = protocol.totalGeneratedWh.plus(delta);
-  } else {
-    protocol.totalConsumedWh = protocol.totalConsumedWh.plus(delta);
-  }
-  protocol.save();
+  // Watcher and project move always; Protocol and EnergyType only when the watcher is not
+  // suspended (replacements are allowed while suspended, but a suspended watcher is excluded
+  // from the global aggregates).
+  applyEnergy(Watcher.load(project.watcher), energyTypeId, delta, 0);
 }
 
 // ─── Daily snapshot helper ────────────────────────────
@@ -465,6 +550,16 @@ function distributeDailyEnergy(
   isGenerator: boolean,
   add: boolean
 ): void {
+  // The registry accepts any uint64 timestamp; BigInt.toI64() aborts above 2^63 - 1. Periods
+  // outside the snapshot range are skipped (symmetrically on apply and undo) instead of
+  // stopping indexing; every total except the daily snapshots is unaffected.
+  if (!isSnapshotTimestamp(fromTimestamp) || !isSnapshotTimestamp(toTimestamp)) {
+    log.warning("Daily snapshots: period {}-{} is outside the supported range; no snapshot written", [
+      fromTimestamp.toString(),
+      toTimestamp.toString(),
+    ]);
+    return;
+  }
   let buckets = computeDailyBuckets(fromTimestamp, toTimestamp, energyWh, readings);
   for (let i = 0; i < buckets.dates.length; i++) {
     applyToSnapshot(projectId, buckets.dates[i], buckets.dayStarts[i], buckets.amounts[i], isGenerator, add);
@@ -519,6 +614,16 @@ function computeDailyBuckets(fromTimestamp: BigInt, toTimestamp: BigInt, energyW
       toTimestamp.toString(),
       energyWh.toString(),
     ]);
+  }
+
+  // A period spanning an absurd number of days would loop once per day: skip it
+  if (toTimestamp.minus(fromTimestamp).gt(BigInt.fromI64(MAX_FALLBACK_DAYS * 86400))) {
+    log.warning("Daily snapshots: fallback period {}-{} spans more than {} days; no snapshot written", [
+      fromTimestamp.toString(),
+      toTimestamp.toString(),
+      MAX_FALLBACK_DAYS.toString(),
+    ]);
+    return buckets;
   }
 
   // Degenerate period: everything goes to the start day

@@ -6,6 +6,7 @@ type Protocol @entity(immutable: false) {
   totalGeneratedWh: BigInt!
   totalConsumedWh: BigInt!
   energyTypeAdmin: Bytes!
+  pendingEnergyTypeAdmin: Bytes    # proposed by transferEnergyTypeAdmin, null once accepted (v2)
 }
 
 type Resolver @entity(immutable: false) {
@@ -36,8 +37,40 @@ type Watcher @entity(immutable: false) {
   totalGeneratedWh: BigInt!
   totalConsumedWh: BigInt!
   projectCount: Int!
+  attestationCount: Int!           # sum of attestationCount over the watcher's projects (v2)
   createdAt: BigInt!
   createdAtBlock: BigInt!
+  pendingOwner: Bytes              # proposed by transferWatcherOwnership, null once accepted (v2)
+  suspended: Boolean!              # true between WatcherSuspended and WatcherUnsuspended (v2)
+  suspendedReason: String          # reason of the CURRENT suspension, null when not suspended
+  suspendedAt: BigInt              # block timestamp of the current suspension, null when not suspended
+  activeSuspension: WatcherSuspension
+  suspensions: [WatcherSuspension!]! @derivedFrom(field: "watcher")
+  # IDs of the energy types the watcher has generation in. Internal bookkeeping used to take the
+  # watcher out of / back into the EnergyType totals when it is suspended / unsuspended.
+  energyTypeIds: [String!]!
+  generatedByType: [WatcherEnergyTypeTotal!]! @derivedFrom(field: "watcher")
+}
+
+# Generated Wh of one watcher in one energy type; mirrors the per-watcher accumulators. (v2)
+type WatcherEnergyTypeTotal @entity(immutable: false) {
+  id: ID!                          # watcherId-energyTypeId
+  watcher: Watcher!
+  energyType: EnergyType!
+  totalGeneratedWh: BigInt!
+}
+
+# One suspension episode of a watcher. (v2)
+type WatcherSuspension @entity(immutable: false) {
+  id: ID!                          # txHash-logIndex of WatcherSuspended
+  watcher: Watcher!
+  reason: String!
+  suspendedAt: BigInt!
+  suspendedAtBlock: BigInt!
+  suspendedTxHash: Bytes!
+  unsuspendedAt: BigInt            # null while the suspension is active
+  unsuspendedAtBlock: BigInt
+  unsuspendedTxHash: Bytes
 }
 
 type WatcherOwnershipTransfer @entity(immutable: true) {
