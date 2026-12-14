@@ -544,7 +544,9 @@ describe("Registry upgrade v1 -> v2", function () {
 
   describe("off-chain UID rule (test/uidRule.ts) on v1-era histories", function () {
     // Histories a directly authorized resolver could write under v1 (no UID or zero-UID checks there).
-    // Each case asserts the exact violation list, so dropping any clause of the rule changes it.
+    // Each case asserts the exact violation list. The cases were chosen so that dropping a clause or a sort
+    // key of the rule (including the zero check for each role) changes at least one list; that was checked
+    // by mutation runs outside the suite, not by the suite itself.
     async function v1Fixture(connection: NetworkConnection) {
       const stack = await deployStack(connection, "EnergyRegistryV1");
       const { registry, watcherOwner, signers } = stack;
@@ -553,6 +555,21 @@ describe("Registry upgrade v1 -> v2", function () {
       await registry.authorizeResolver(signers[9].address);
       return { stack, r: registry.connect(signers[9]), attester: stack.attester.address };
     }
+
+    it("flags a zero uid in EnergyAttested, and a replacement of it (zero, never introduced oldUid)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const { stack, r, attester } = await networkHelpers.loadFixture(v1Fixture);
+      // v1 accepts a zero UID in recordAttestation (no zero check)
+      await r.recordAttestation(ZeroHash, 1, 1000, 1060, 5n, attester, "", []);
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal(["uid is bytes32(0)"]);
+      // Its period map now reads 0, so v1 also accepts oldUid = 0 for that period
+      await r.recordReplacement(ZeroHash, keccakId("N"), 1, 1000, 1060, 5n, 7n, attester, "", []);
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal([
+        "uid is bytes32(0)",
+        "oldUid is bytes32(0)",
+        `oldUid ${ZeroHash} was never introduced`,
+      ]);
+    });
 
     it("flags a never-introduced (zero) oldUid and a later reuse of a UID first seen only as oldUid", async function () {
       const { networkHelpers } = await hre.network.connect();

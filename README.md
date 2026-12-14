@@ -1518,7 +1518,7 @@ Checks all files in `scripts/` and `test/`. Uses `typescript-eslint` with unused
 npx hardhat test
 ```
 
-273 tests covering:
+274 tests covering:
 
 **Core Attestation & Chain Enforcement:**
 
