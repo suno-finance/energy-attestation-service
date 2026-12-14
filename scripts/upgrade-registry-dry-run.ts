@@ -12,10 +12,14 @@
 //        npx hardhat run scripts/upgrade-registry-dry-run.ts
 //      Without NEW_IMPLEMENTATION, a v2 implementation is deployed on the fork only and the calldata
 //      printed for it is illustrative (its address will differ from the real deployment).
-//      The resolver, EAS and schema UID come from deployment-addresses.json for the forked chain
-//      (Polygon 137, Celo 42220, Amoy 80002); override with RESOLVER_ADDRESS, EAS_ADDRESS, SCHEMA_UID.
+//      The chain id is read from FORK_URL (eth_chainId; the in-process fork itself reports 31337) and
+//      is used for the address lookup and the printed transaction. The resolver, EAS and schema UID
+//      come from deployment-addresses.json for that chain (Polygon 137, Celo 42220, Amoy 80002);
+//      override with RESOLVER_ADDRESS, EAS_ADDRESS, SCHEMA_UID.
 //      Optional KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid adds the v1-lookup checks
-//      for a real attestation recorded on the live chain.
+//      for a real attestation recorded on the live chain (uid compared case-insensitively).
+//      Optional MAX_IDS (default 200): how many watcher and project IDs the before/after comparison
+//      covers; a warning is printed when IDs beyond the cap are skipped.
 //   2. Local demo (no FORK_URL): deploys EAS, the v1 baseline (test fixture) behind a proxy and the
 //      resolver on the in-process network, then runs the same flow.
 //
@@ -26,22 +30,17 @@
 //
 // Do not pass --network: the script always runs on the in-process "default" network.
 import hre from "hardhat";
-import { AbiCoder, Wallet, getAddress, toBeHex, type Contract } from "ethers";
+import { AbiCoder, Wallet, getAddress, id, toBeHex, zeroPadValue, type Contract } from "ethers";
 import { readFileSync } from "node:fs";
+import { maxIdsFromEnv, parseKnownAttestation, remoteChainId, resolveForkStack, sameBytes32, type DryRunStack } from "./dry-run-lib.js";
 import type { NetworkConnection } from "hardhat/types/network";
 
 const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-const MAX_IDS_TO_COMPARE = 200n;
+const MAX_IDS_TO_COMPARE = maxIdsFromEnv(process.env.MAX_IDS);
 const SCHEMA =
   "uint64 projectId, uint32 readingCount, uint32 readingIntervalMinutes, uint256[] readings, uint64 fromTimestamp, string method, string metadataURI";
-const NETWORK_BY_CHAIN_ID: Record<string, string> = { "137": "polygon", "42220": "celo", "80002": "amoy" };
 
-interface Stack {
-  proxy: string;
-  resolver: string;
-  eas: string;
-  schemaUID: string;
-}
+type Stack = DryRunStack;
 
 function encodeReport(projectId: bigint, fromTimestamp: bigint, readings: bigint[], intervalMinutes: number): string {
   return AbiCoder.defaultAbiCoder().encode(
@@ -114,22 +113,6 @@ async function setUpLocalDemo(connection: NetworkConnection): Promise<Stack> {
   return { proxy: proxyAddress, resolver: await resolver.getAddress(), eas: await eas.getAddress(), schemaUID };
 }
 
-function forkStack(chainId: bigint): Stack {
-  const proxy = process.env.REGISTRY_ADDRESS;
-  if (!proxy) throw new Error("Set REGISTRY_ADDRESS (the registry proxy) when FORK_URL is set.");
-  const name = NETWORK_BY_CHAIN_ID[chainId.toString()];
-  const known = name
-    ? (JSON.parse(readFileSync("deployment-addresses.json", "utf8")) as Record<string, Record<string, string>>)[name] ?? {}
-    : {};
-  const resolver = process.env.RESOLVER_ADDRESS ?? known.resolver;
-  const eas = process.env.EAS_ADDRESS ?? known.eas;
-  const schemaUID = process.env.SCHEMA_UID ?? known.schemaUID;
-  if (!resolver || !eas || !schemaUID) {
-    throw new Error(`Chain ${chainId} is not in deployment-addresses.json: set RESOLVER_ADDRESS, EAS_ADDRESS and SCHEMA_UID.`);
-  }
-  return { proxy, resolver, eas, schemaUID };
-}
-
 /** Submits one attestation through EAS from the impersonated test account and returns its UID. */
 async function attestThroughEas(
   connection: NetworkConnection,
@@ -174,13 +157,20 @@ async function main() {
   // ship for Polygon/Celo; mining one local block makes every later call run on local blocks.
   if (forkUrl) await networkHelpers.mine();
 
-  const chainId = (await provider.getNetwork()).chainId;
-  const stack = forkUrl ? forkStack(chainId) : await setUpLocalDemo(connection);
+  // The in-process fork reports Hardhat's chain id (31337); the real one comes from FORK_URL.
+  const chainId = forkUrl ? await remoteChainId(forkUrl) : (await provider.getNetwork()).chainId;
+  const stack = forkUrl
+    ? resolveForkStack(chainId, process.env, JSON.parse(readFileSync("deployment-addresses.json", "utf8")) as Record<string, Record<string, string>>)
+    : await setUpLocalDemo(connection);
   const proxyAddress = stack.proxy;
   console.log(`Mode            : ${forkUrl ? "fork of chain " + chainId + " (in memory)" : "local demo (in-process network)"}`);
   console.log(`Registry proxy  : ${getAddress(proxyAddress)}`);
   console.log(`Resolver / EAS  : ${getAddress(stack.resolver)} / ${getAddress(stack.eas)}`);
   console.log(`Schema UID      : ${stack.schemaUID}`);
+
+  for (const [label, address] of [["registry proxy", stack.proxy], ["resolver", stack.resolver], ["EAS", stack.eas]]) {
+    if ((await provider.getCode(address)) === "0x") throw new Error(`No code at the ${label} address ${address} on chain ${chainId}.`);
+  }
 
   const registry = await ethers.getContractAt("EnergyRegistry", proxyAddress);
   const owner: string = await registry.owner();
@@ -235,12 +225,23 @@ async function main() {
   console.log(`\nKnown v1 attestation (simulation): project ${testProject} [${v1From}, ${v1To}) 1000 Wh, uid ${v1Uid}`);
 
   // Simulate the upgrade: impersonate the owner (no key involved) and execute.
+  const watcherCount: bigint = (await registry.getNextWatcherId()) - 1n;
+  const projectCount: bigint = (await registry.getNextProjectId()) - 1n;
+  const capHit = watcherCount > MAX_IDS_TO_COMPARE || projectCount > MAX_IDS_TO_COMPARE;
+  if (capHit) {
+    console.warn(
+      `\nWARNING: ${watcherCount} watchers / ${projectCount} projects exist but only IDs 1-${MAX_IDS_TO_COMPARE} are compared. ` +
+        `IDs above ${MAX_IDS_TO_COMPARE} are SKIPPED; rerun with MAX_IDS=${watcherCount > projectCount ? watcherCount : projectCount} to cover all.`
+    );
+  }
   const before = await viewSnapshot(registry as unknown as Contract);
   await networkHelpers.impersonateAccount(owner);
   await networkHelpers.setBalance(owner, 10n ** 20n);
   const ownerSigner = await ethers.getSigner(owner);
   const receipt = await (await ownerSigner.sendTransaction({ to: proxyAddress, data })).wait();
   console.log(`\nSimulated upgrade: status ${receipt!.status}, gas ${receipt!.gasUsed}`);
+  const upgradedTopic = id("Upgraded(address)");
+  const upgradedEvents = receipt!.logs.filter((log) => sameBytes32(log.address, proxyAddress) && log.topics[0] === upgradedTopic);
 
   // Post-upgrade checklist: read-only calls (section 4 of docs/UPGRADE-v2.md); the same calls apply
   // on the real chain.
@@ -255,12 +256,19 @@ async function main() {
   }
   const checks: Array<[string, boolean]> = [
     ["implementation slot = new implementation", implAfter === newImpl],
+    [
+      "proxy emitted Upgraded(newImplementation) once",
+      upgradedEvents.length === 1 && sameBytes32(upgradedEvents[0].topics[1], zeroPadValue(newImpl, 32)),
+    ],
     ["owner unchanged", (await registry.owner()) === owner],
-    ["all watcher/project/energy-type views unchanged (incl. pendingOwner, energy type admin)", before === after],
+    [
+      `all watcher/project/energy-type views unchanged (incl. pendingOwner, energy type admin; watcher/project IDs 1-${MAX_IDS_TO_COMPARE}${capHit ? ", SOME IDS SKIPPED" : ""})`,
+      before === after,
+    ],
     ["isAuthorizedResolver(resolver) = true", (await registry.isAuthorizedResolver(stack.resolver)) === true],
-    ["known v1 attestation: getAttestedPeriodUID(project, from, to) = uid", (await registry.getAttestedPeriodUID(testProject, v1From, v1To)) === v1Uid],
+    ["known v1 attestation: getAttestedPeriodUID(project, from, to) = uid", sameBytes32(await registry.getAttestedPeriodUID(testProject, v1From, v1To), v1Uid)],
     ["known v1 attestation: hasAttestationRecord(uid) = false", (await registry.hasAttestationRecord(v1Uid)) === false],
-    ["getProjectContext(p) matches getProject(p) for every project", contextMatches],
+    [`getProjectContext(p) matches getProject(p) for project IDs 1-${MAX_IDS_TO_COMPARE}${capHit ? " (SOME IDS SKIPPED)" : ""}`, contextMatches],
     ["isWatcherSuspended(1) = false", (await registry.isWatcherSuspended(1)) === false],
     ["getPendingEnergyTypeAdmin() = 0x0", (await registry.getPendingEnergyTypeAdmin()) === ethers.ZeroAddress],
     ["getPendingWatcherOwner(1) = 0x0", (await registry.getPendingWatcherOwner(1)) === ethers.ZeroAddress],
@@ -269,10 +277,13 @@ async function main() {
   ];
   const knownReal = process.env.KNOWN_ATTESTATION;
   if (knownReal) {
-    const [p, f, t, uid] = knownReal.split(",").map((x) => x.trim());
+    const k = parseKnownAttestation(knownReal);
     checks.push(
-      [`KNOWN_ATTESTATION: getAttestedPeriodUID(${p}, ${f}, ${t}) = ${uid}`, (await registry.getAttestedPeriodUID(p, f, t)) === uid],
-      ["KNOWN_ATTESTATION: hasAttestationRecord(uid) = false", (await registry.hasAttestationRecord(uid)) === false]
+      [
+        `KNOWN_ATTESTATION: getAttestedPeriodUID(${k.projectId}, ${k.fromTimestamp}, ${k.toTimestamp}) = ${k.uid}`,
+        sameBytes32(await registry.getAttestedPeriodUID(k.projectId, k.fromTimestamp, k.toTimestamp), k.uid),
+      ],
+      ["KNOWN_ATTESTATION: hasAttestationRecord(uid) = false", (await registry.hasAttestationRecord(k.uid)) === false]
     );
   }
 
