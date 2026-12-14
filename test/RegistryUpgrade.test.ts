@@ -421,6 +421,21 @@ describe("Registry upgrade v1 -> v2", function () {
         .withArgs(l.uidA);
     });
 
+    it("documented limit: an already-replaced v1 UID used as newUid in another period's replacement", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const l = await networkHelpers.loadFixture(legacyFixture);
+      const { registry, attester } = l.stack;
+      const r = registry.connect(l.directResolver);
+      // Replace uidX (project 1 [1180,1240)) with uidA, which was already replaced by uidB in v1
+      await r.recordReplacement(l.uidX, l.uidA, 1, 1180, 1240, 999n, 4n, attester.address, "", []);
+      expect(await registry.getAttestedPeriodUID(1, 1180, 1240)).to.equal(l.uidA); // current UID ...
+      expect(await registry.getReplacementUID(l.uidA)).to.equal(l.uidB); // ... is a replaced UID
+      expect(await registry.getAttestedPeriodUID(1, 1000, 1060)).to.equal(l.uidB); // old period still resolves to B
+      await expect(r.recordReplacement(l.uidA, keccakId("fix"), 1, 1180, 1240, 4n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "AttestationAlreadyReplaced")
+        .withArgs(l.uidA);
+    });
+
     it("documented limit: cycle A(v1) -> B -> A by a direct resolver (not detected)", async function () {
       // Inside the trust model (owner-authorized resolver only); the deployed resolver uses unique EAS UIDs.
       const { networkHelpers } = await hre.network.connect();

@@ -26,14 +26,18 @@ async function rejection(promise: Promise<unknown>): Promise<string> {
   }
 }
 
-/** Tiny local JSON-RPC mock: answers every request with the given status and body; records the requests. */
+/**
+ * Tiny local JSON-RPC mock: answers every request with the given status and body. Every request is recorded
+ * (method, path and raw body) BEFORE any parsing, so even a body-less request (e.g. a followed redirect
+ * turned into a GET) shows up in `requests`.
+ */
 async function mockRpc(status: number, body: unknown, headers: Record<string, string> = {}): Promise<{ url: string; requests: unknown[]; server: Server }> {
   const requests: unknown[] = [];
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
-      requests.push(JSON.parse(raw));
+      requests.push({ method: req.method, url: req.url, raw });
       res.writeHead(status, { "content-type": "application/json", ...headers });
       res.end(JSON.stringify(body));
     });
@@ -74,7 +78,9 @@ describe("Dry-run helpers", function () {
     const ok = await mockRpc(200, { jsonrpc: "2.0", id: 1, result: "0x89" });
     try {
       expect(await remoteChainId(ok.url)).to.equal(137n);
-      expect(ok.requests).to.deep.equal([{ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }]);
+      expect(ok.requests).to.have.length(1);
+      expect(ok.requests[0]).to.include({ method: "POST" });
+      expect(JSON.parse((ok.requests[0] as { raw: string }).raw)).to.deep.equal({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] });
     } finally {
       ok.server.close();
     }
@@ -84,15 +90,19 @@ describe("Dry-run helpers", function () {
     } finally {
       rpcError.server.close();
     }
-    // A redirect is refused, not followed (the target would answer a valid chain id)
-    const target = await mockRpc(200, { jsonrpc: "2.0", id: 1, result: "0x1" });
-    const redirect = await mockRpc(302, {}, { location: target.url });
-    try {
-      expect(await rejection(remoteChainId(redirect.url))).to.match(/eth_chainId on FORK_URL failed: .*redirect/i);
-      expect(target.requests).to.deep.equal([]);
-    } finally {
-      redirect.server.close();
-      target.server.close();
+    // A redirect is refused, not followed (the target would answer a valid chain id). 307 keeps the method
+    // and body, so a followed redirect would be a complete POST the target records.
+    for (const status of [302, 307]) {
+      const target = await mockRpc(200, { jsonrpc: "2.0", id: 1, result: "0x1" });
+      const redirect = await mockRpc(status, {}, { location: target.url });
+      try {
+        expect(await rejection(remoteChainId(redirect.url))).to.match(/eth_chainId on FORK_URL failed: .*redirect/i);
+        expect(redirect.requests).to.have.length(1);
+        expect(target.requests).to.deep.equal([]);
+      } finally {
+        redirect.server.close();
+        target.server.close();
+      }
     }
     const httpError = await mockRpc(503, {});
     try {
