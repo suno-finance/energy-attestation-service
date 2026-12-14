@@ -22,9 +22,10 @@ export const DEFAULT_MAX_IDS = 200n;
 
 /**
  * Chain id of the forked (remote) chain. The in-process fork reports Hardhat's own chain id (31337),
- * so the real one is read from FORK_URL with a single read-only eth_chainId JSON-RPC call.
+ * so the real one is read from FORK_URL with a single read-only eth_chainId JSON-RPC call. `label` names the
+ * environment variable the URL came from in error messages (scripts/registry-v2-snapshot.ts passes RPC_URL).
  */
-export async function remoteChainId(forkUrl: string, timeoutMs = 15_000): Promise<bigint> {
+export async function remoteChainId(forkUrl: string, timeoutMs = 15_000, label = "FORK_URL"): Promise<bigint> {
   const response = await fetch(forkUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -34,12 +35,12 @@ export async function remoteChainId(forkUrl: string, timeoutMs = 15_000): Promis
     signal: AbortSignal.timeout(timeoutMs),
   }).catch((error: unknown) => {
     const cause = (error as { cause?: { message?: string } }).cause?.message;
-    throw new Error(`eth_chainId on FORK_URL failed: ${(error as Error).message}${cause ? ` (${cause})` : ""}`);
+    throw new Error(`eth_chainId on ${label} failed: ${(error as Error).message}${cause ? ` (${cause})` : ""}`);
   });
-  if (!response.ok) throw new Error(`eth_chainId on FORK_URL failed: HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`eth_chainId on ${label} failed: HTTP ${response.status}`);
   const body = (await response.json()) as { result?: unknown; error?: { message?: string } };
   if (typeof body.result !== "string" || !/^0x[0-9a-fA-F]+$/.test(body.result)) {
-    throw new Error(`eth_chainId on FORK_URL returned no chain id: ${body.error?.message ?? JSON.stringify(body)}`);
+    throw new Error(`eth_chainId on ${label} returned no chain id: ${body.error?.message ?? JSON.stringify(body)}`);
   }
   return BigInt(body.result);
 }

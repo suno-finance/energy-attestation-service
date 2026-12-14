@@ -106,7 +106,9 @@ describe("Dry-run helpers", function () {
     }
     const httpError = await mockRpc(503, {});
     try {
-      expect(await rejection(remoteChainId(httpError.url))).to.match(/HTTP 503/);
+      expect(await rejection(remoteChainId(httpError.url))).to.match(/eth_chainId on FORK_URL failed: HTTP 503/);
+      // scripts/registry-v2-snapshot.ts names its own variable
+      expect(await rejection(remoteChainId(httpError.url, 15_000, "RPC_URL"))).to.match(/eth_chainId on RPC_URL failed: HTTP 503/);
     } finally {
       httpError.server.close();
     }

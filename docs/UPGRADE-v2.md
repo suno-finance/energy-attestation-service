@@ -287,15 +287,21 @@ configuration variables only for `--network amoy|celo|polygon`).
    npx hardhat run scripts/registry-v2-snapshot.ts        # or: RPC_URL=... npm run registry-v2:snapshot
    ```
 
-   It reads, at the latest block: `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()`, the next ids,
+   It reads, at the pinned block (latest − `CONFIRMATIONS`, default 32, so a reorg of the newest blocks cannot move
+   it): `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()`, the next ids,
    `isAuthorizedResolver(<resolver>)`, every watcher and project (all IDs, no cap), energy types 0–255, and the
-   EIP-1967 implementation slot, and writes `registry-snapshot-<chainId>-<block>.json` (or `SNAPSHOT_FILE`). It prints
+   EIP-1967 implementation slot, and writes `registry-snapshot-<chainId>-<block>.json` (or `SNAPSHOT_FILE`; the
+   default name is git-ignored, so step 2's clean-tree check still passes). It prints
    the **current implementation = ROLLBACK TARGET** and whether its code is the v1 baseline of this repository, and the
    pending registry owner (a pending `transferOwnership` proposal survives the upgrade: if it is not intended, cancel it
    first with `transferOwnership(address(0))`, which OpenZeppelin `Ownable2Step` allows, or complete it). `REGISTRY_ADDRESS` / `RESOLVER_ADDRESS` default to `deployment-addresses.json` for the RPC's
    chain id; optional `PROBE_ADDRESSES=0xA,0xB` also records those addresses' attester rights for every watcher and
    project (attester sets cannot be enumerated by a view). Keep the file with the upgrade record. Take it shortly
    before step 5; activity in between is expected and handled in step 6.
+
+   Every read is pinned to that block and runs `CONCURRENCY` calls in parallel (default 8). A full node keeps the
+   state of only the newest ~128 blocks (about 4 minutes on Polygon, about 2 minutes on Celo); if the RPC answers
+   "missing trie node" / "header not found", or the registry is large, use an archive RPC.
 2. **Deploy the v2 implementation** from any funded account (the implementation is inert: its constructor
    calls `_disableInitializers()` and anyone deploying it gains no rights):
 
@@ -357,10 +363,14 @@ configuration variables only for `--network amoy|celo|polygon`).
    npx hardhat run scripts/registry-v2-snapshot.ts        # or: npm run registry-v2:verify
    ```
 
-   It re-reads every snapshot value at the latest block and reads the proxy's logs between the two blocks
-   (`LOG_CHUNK` blocks per `eth_getLogs`, default 2000). Values that a registry event in that range can have changed
-   (normal activity, e.g. a new attestation moves its project and watcher) are listed as **skipped**; every other
-   value must be equal, and an event the script cannot attribute fails the run. Then it runs the v2 checks of
+   It re-reads every snapshot value at the pinned block (latest − `CONFIRMATIONS`) and reads every proxy log after
+   the snapshot block up to it (`LOG_CHUNK` blocks per `eth_getLogs`, default 2000, integer ≥ 1). It **replays**
+   those events onto the snapshot exactly as the contract applies them (e.g. `EnergyAttested` adds `energyWh` to
+   the project's and its watcher's total and sets the chain tip; `ProjectTransferred` moves the totals, swap-and-pops
+   the source list and pushes onto the target list; `*TransferStarted` and suspension events change no v1 view)
+   and compares the result with what it read, **field by field, nothing skipped**: activity in between is
+   expected, but every value must be exactly what the snapshot plus the events produce, so a storage change
+   without its event fails. An event the replay cannot apply fails the run. Then it runs the v2 checks of
    section 4. Exit codes: **0** = pass, **1** = a check failed (each line is printed `[ok]` / `[FAIL]`),
    **2** = usage, configuration or RPC error (nothing was verified; fix and rerun). Finally, the next regular
    attestation through EAS must succeed and `getAttestationRecord(newUid)` must return its values.
@@ -372,23 +382,27 @@ rollback of section 5. The rollback target is `meta.implementation` of the step-
 
 The dry-run script runs these checks on the fork (the last item as its end-to-end step). On the real chain
 `scripts/registry-v2-snapshot.ts` (`MODE=verify`, section 3 step 6) runs all of them except the last one, which is
-the next regular attestation; "unchanged" there means equal to the step-1 snapshot, except values changed by registry
-events after it.
+the next regular attestation; "unchanged" there means equal to the step-1 snapshot with the registry events logged
+after it replayed onto it.
 
 - `eth_getStorageAt(proxy, 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)` = new implementation,
-  and the upgrade transaction emitted exactly one `Upgraded(newImplementation)` event from the proxy.
+  and exactly one `Upgraded` event was logged by the proxy after the snapshot, announcing that implementation (an
+  intermediate upgrade fails); no `Initialized` event after the snapshot (no initializer runs).
 - `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()` unchanged.
 - `getNextWatcherId()`, `getNextProjectId()` unchanged; for watcher and project IDs 1–`MAX_IDS` (default 200; the
   dry run warns when IDs are skipped): `getWatcher`, `getProject`, `getWatcherProjects`, the four `getTotal*`
   accumulators, `getProjectLastTimestamp`, `getProjectMetadataURI` unchanged; for energy type ids 0–255:
   `isEnergyTypeRegistered`, `getEnergyTypeName` unchanged.
-- `isAuthorizedResolver(<resolver>)` = true.
+- `isAuthorizedResolver(<resolver>)` = true at the upgrade block.
 - For a known v1 attestation `(projectId, from, to, uid)`: `getAttestedPeriodUID(projectId, from, to)` = `uid`,
   `hasAttestationRecord(uid)` = false (v1 attestations have no record). The dry run uses the attestation it
   created under v1 on the fork, plus `KNOWN_ATTESTATION` when given.
 - For project IDs 1–`MAX_IDS`: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
-- New views answer: `isWatcherSuspended(1)` = false, `getPendingWatcherOwner(1)` = `0x0`,
-  `getPendingEnergyTypeAdmin()` = `0x0`, `hasAttestationRecord(0x0)` = false.
+- New views answer, with the fresh-state values: `isWatcherSuspended(w)` = false, `getPendingWatcherOwner(w)` =
+  `0x0` (the dry run checks watcher 1; `MODE=verify` checks every watcher), `getPendingEnergyTypeAdmin()` = `0x0`,
+  `hasAttestationRecord(0x0)` = false. On the real chain a v2 event after the upgrade (`WatcherSuspended`,
+  `*TransferStarted`, accept) legitimately changes the first three; `MODE=verify` expects exactly what those
+  events say.
 - `UPGRADE_INTERFACE_VERSION()` = `"5.0.0"`.
 - The next attestation through EAS succeeds and `getAttestationRecord(newUid)` returns its `(toTimestamp, energyWh)`
   (the dry run also replaces the v1 attestation through EAS and checks `getAttestedPeriodUID`,

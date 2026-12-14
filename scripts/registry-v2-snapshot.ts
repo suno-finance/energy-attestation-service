@@ -13,31 +13,36 @@
 //   (Polygon 137, Celo 42220, Amoy 80002); empty values count as unset.
 // - PROBE_ADDRESSES (snapshot only, optional): addresses whose isWatcherAttester / isProjectAttester rights
 //   are recorded for every watcher and project (attester sets have no enumeration view); verify reuses them.
-// - LOG_CHUNK (verify only, default 2000): block range of each eth_getLogs call.
+// - LOG_CHUNK (verify only, default 2000, integer >= 1): block range of each eth_getLogs call.
+// - CONFIRMATIONS (default 32, integer >= 0): both modes read at latest block - CONFIRMATIONS, so a reorg of
+//   the newest blocks cannot change the pinned block. CONCURRENCY (default 8, integer >= 1): parallel eth_calls.
+//   Reads are pinned to that block: if the RPC prunes state older than ~128 blocks (about 4 min on Polygon,
+//   about 2 min on Celo), a large registry may need an archive RPC.
 // - snapshot: reads every value the §4 checklist compares (owner, pending owner, energy type admin, next ids,
-//   isAuthorizedResolver, every watcher, every project, energy types 0-255) at the latest block, plus the
+//   isAuthorizedResolver, every watcher, every project, energy types 0-255) at the pinned block, plus the
 //   EIP-1967 implementation slot (the v1 implementation: the ROLLBACK TARGET) and whether its code is the v1
 //   baseline of this repository, and writes it to SNAPSHOT_FILE (default
-//   registry-snapshot-<chainId>-<block>.json). Keep that file with the upgrade record.
-// - verify: re-reads the same values at the latest block and compares them. Keys changed by registry events
-//   between the two blocks (normal activity) are listed as skipped, not compared; any other difference fails.
-//   It also runs the v2-only checks (implementation changed and announced by Upgraded, new views answer,
-//   getProjectContext matches getProject, new implementation code = contracts/EnergyRegistry.sol of the checked-out
-//   commit, optional NEW_IMPLEMENTATION and KNOWN_ATTESTATION).
+//   registry-snapshot-<chainId>-<block>.json, git-ignored). Keep that file with the upgrade record.
+// - verify: re-reads the same values at the pinned block, replays every registry event logged since the
+//   snapshot block onto the snapshot (the expected state) and compares every field: nothing is skipped. An
+//   event the replay cannot apply fails the run. Then the v2 checks: implementation changed, exactly one
+//   Upgraded (to it) and no Initialized since the snapshot, the resolver authorized at the upgrade block,
+//   pending admin / pending watcher owners / suspensions as the v2 events say (0x0 / false otherwise), new
+//   views answer, getProjectContext matches getProject, new implementation code = contracts/EnergyRegistry.sol
+//   of the checked-out commit, optional NEW_IMPLEMENTATION and KNOWN_ATTESTATION.
 // Exit codes: 0 = pass (snapshot written / all checks passed); 1 = a check failed; 2 = usage, configuration
 // or RPC error (nothing was verified).
 import hre from "hardhat";
 import { readFileSync, writeFileSync } from "node:fs";
-import { Interface, JsonRpcProvider, type InterfaceAbi } from "ethers";
+import { JsonRpcProvider, type InterfaceAbi } from "ethers";
 import { NETWORK_BY_CHAIN_ID, parseKnownAttestation, remoteChainId } from "./dry-run-lib.js";
 import {
   EXIT,
   classifyImplementation,
-  compareSnapshots,
-  dirtyKeys,
+  DEFAULTS,
+  intFromEnv,
   readRegistryState,
-  registryLogs,
-  v2Checks,
+  verifyAgainstSnapshot,
   type CodeCandidate,
   type Snapshot,
 } from "./registry-snapshot-lib.js";
@@ -62,7 +67,20 @@ async function main(): Promise<number> {
   const rpcUrl = env("RPC_URL");
   if (mode !== "snapshot" && mode !== "verify") throw new UsageError("Set MODE=snapshot or MODE=verify.");
   if (!rpcUrl) throw new UsageError("Set RPC_URL (read-only RPC endpoint of the target chain).");
-  const chainId = await remoteChainId(rpcUrl);
+  let confirmations: number, concurrency: number, logChunk: number;
+  try {
+    confirmations = intFromEnv("CONFIRMATIONS", env("CONFIRMATIONS"), DEFAULTS.CONFIRMATIONS, 0);
+    concurrency = intFromEnv("CONCURRENCY", env("CONCURRENCY"), DEFAULTS.CONCURRENCY, 1);
+    logChunk = intFromEnv("LOG_CHUNK", env("LOG_CHUNK"), DEFAULTS.LOG_CHUNK, 1);
+  } catch (error) {
+    throw new UsageError((error as Error).message);
+  }
+  const chainId = await remoteChainId(rpcUrl, undefined, "RPC_URL");
+  const pinnedBlock = async () => {
+    const latest = await provider.getBlockNumber();
+    if (latest < confirmations) throw new UsageError(`CONFIRMATIONS=${confirmations} exceeds the chain height ${latest}.`);
+    return latest - confirmations;
+  };
   const provider = new JsonRpcProvider(rpcUrl, Number(chainId), { staticNetwork: true });
   const abi = JSON.parse(readFileSync("abi/EnergyRegistry.json", "utf8")) as InterfaceAbi;
   const deployments = JSON.parse(readFileSync("deployment-addresses.json", "utf8")) as Record<string, Record<string, string>>;
@@ -75,12 +93,12 @@ async function main(): Promise<number> {
       throw new UsageError(`Chain ${chainId} is not in deployment-addresses.json: set REGISTRY_ADDRESS and RESOLVER_ADDRESS.`);
     }
     const probes = (env("PROBE_ADDRESSES") ?? "").split(",").map((a) => a.trim()).filter((a) => a !== "");
-    const block = await provider.getBlockNumber();
-    const snapshot = await readRegistryState(provider, abi, proxy, [resolver], block, probes);
+    const block = await pinnedBlock();
+    const snapshot = await readRegistryState(provider, abi, proxy, [resolver], block, probes, concurrency);
     const kind = await implementationKind(provider, snapshot.meta.implementation);
     const file = env("SNAPSHOT_FILE") ?? `registry-snapshot-${chainId}-${block}.json`;
     writeFileSync(file, JSON.stringify({ ...snapshot, meta: { ...snapshot.meta, implementationCode: kind } }, null, 2) + "\n");
-    console.log(`Chain ${chainId}, block ${block}, proxy ${snapshot.meta.proxy}`);
+    console.log(`Chain ${chainId}, block ${block} (latest - ${confirmations} confirmations), proxy ${snapshot.meta.proxy}`);
     console.log(`Implementation (EIP-1967 slot) = ROLLBACK TARGET: ${snapshot.meta.implementation} — code: ${kind}`);
     console.log(`Watchers ${BigInt(snapshot.values.nextWatcherId as string) - 1n}, projects ${BigInt(snapshot.values.nextProjectId as string) - 1n}`);
     console.log(`Pending registry owner: ${snapshot.values.pendingOwner} (0x0 = none; a pending proposal survives the upgrade)`);
@@ -95,32 +113,22 @@ async function main(): Promise<number> {
     throw new UsageError(`Snapshot is from chain ${before.meta.chainId}, RPC_URL is chain ${chainId}.`);
   }
   const known = env("KNOWN_ATTESTATION");
-  const block = await provider.getBlockNumber();
-  const after = await readRegistryState(provider, abi, before.meta.proxy, before.meta.resolvers, block, before.meta.probes ?? []);
-  const iface = new Interface(abi);
-  const logs = await registryLogs(provider, before.meta.proxy, before.meta.blockNumber + 1, block, Number(env("LOG_CHUNK") ?? 2000));
-  const projectWatcher = (p: string) => (before.values[`project:${p}`] as { watcherId?: string } | undefined)?.watcherId;
-  const dirty = dirtyKeys(iface, logs, projectWatcher);
-  const comparison = compareSnapshots(before, after, dirty.keys);
-  const upgradedTo = logs
-    .map((log) => iface.parseLog(log))
-    .filter((parsed) => parsed?.name === "Upgraded")
-    .map((parsed) => parsed!.args.implementation as string);
-  const checks = await v2Checks(provider, abi, before, after, upgradedTo, {
+  const block = await pinnedBlock();
+  const { logs, replay, mismatches, checks, after } = await verifyAgainstSnapshot(provider, abi, before, block, {
+    logChunk,
+    concurrency,
     newImplementation: env("NEW_IMPLEMENTATION"),
     knownAttestation: known ? parseKnownAttestation(known) : undefined,
   });
-  const kind = await implementationKind(provider, after.meta.implementation);
-  checks.push([`implementation code is ${V2_LABEL} (found: ${kind})`, kind === V2_LABEL]);
-  checks.unshift(
-    [`no unrecognised registry events in blocks ${before.meta.blockNumber + 1}-${block}${dirty.unknown.length ? ": " + dirty.unknown.join(", ") : ""}`, dirty.unknown.length === 0],
-    [`every snapshot value not touched by a registry event is unchanged (${comparison.mismatches.length} mismatches)`, comparison.mismatches.length === 0]
-  );
-  console.log(`Chain ${chainId}: snapshot block ${before.meta.blockNumber} -> verify block ${block}, ${logs.length} registry logs in between`);
-  if (comparison.skipped.length > 0) {
-    console.log(`Skipped (changed by registry events in between, expected activity): ${comparison.skipped.join(", ")}`);
+  if (after.meta.implementation !== before.meta.implementation) {
+    const kind = await implementationKind(provider, after.meta.implementation);
+    checks.push([`implementation code is ${V2_LABEL} (found: ${kind})`, kind === V2_LABEL]);
   }
-  for (const mismatch of comparison.mismatches) console.log(`  MISMATCH ${mismatch}`);
+  console.log(
+    `Chain ${chainId}: snapshot block ${before.meta.blockNumber} -> verify block ${block} (latest - ${confirmations}), ` +
+      `${logs.length} registry logs replayed (${replay.applied} applied)`
+  );
+  for (const mismatch of mismatches) console.log(`  MISMATCH ${mismatch}`);
   let failed = false;
   for (const [label, ok] of checks) {
     console.log(`  [${ok ? "ok" : "FAIL"}] ${label}`);
