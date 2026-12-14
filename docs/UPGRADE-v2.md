@@ -322,7 +322,7 @@ only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips t
 
 - **Subgraph**: new events `WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`,
   `EnergyTypeAdminTransferStarted` are handled; `WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred` now fire
-  on accept. Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
+  on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team); only the current pending owner/admin is indexed, not proposal history. Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
   "Suspension and global totals"). The version label stays 0.0.6 (never deployed) and ships with the v2 handlers.
 - **SDK**: the one-step transfer calls now only propose; add the accept calls, the new views, events and errors, and
   drop `EnergyRevoked`.
