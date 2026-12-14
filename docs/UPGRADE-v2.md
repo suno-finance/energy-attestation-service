@@ -32,34 +32,43 @@ Totals above `type(uint192).max` revert with `EnergyValueTooLarge(energyWh)`.
 - Duplicate detection keeps v1's errors: `PeriodAlreadyAttested(projectId, from, to)` when the current
   attestation at `fromTimestamp` has the same `toTimestamp` (from its record, or from the v1 map for v1
   attestations), otherwise `PeriodStartAlreadyAttested(projectId, from)`.
-- `getAttestedPeriodUID(projectId, from, to)` works for v1 and v2 attestations and never returns a replaced UID.
+- `getAttestedPeriodUID(projectId, from, to)` works for v1 and v2 attestations and never returns a replaced UID
+  (sole exception: a v1 UID reused in a cycle by a directly authorized resolver, see [Legacy UIDs](#legacy-uids)).
 
 **Record write guards.** Before writing a record (new attestation or replacement) the registry rejects:
 `toTimestamp <= fromTimestamp` (`InvalidPeriod(from, to)`: a record with `toTimestamp = 0` would be invisible,
 because a non-zero `toTimestamp` marks presence), a zero new UID (`ZeroAttestationUid()`: the zero UID marks a free
-period start) and a new UID that already has a record (`AttestationRecordExists(uid)`, UID reuse). The current
-resolver never triggers them (it rejects empty periods itself with `InvalidTimestamps()`, and EAS UIDs are unique);
+period start) and a new UID that already has a record (`AttestationRecordExists(uid)`, UID reuse). A replacement
+whose `newUid` equals `oldUid` reverts first with `ReplacementUidEqualsOld(uid)` (a pure comparison, no storage
+read, so it also covers v1 UIDs). The current resolver never triggers them (it rejects empty periods itself with `InvalidTimestamps()`, and EAS UIDs are unique);
 they protect the registry from a non-standard or directly authorized resolver. UIDs recorded by v1 have no record,
 so reusing a v1 UID is not detected (see [Legacy UIDs](#legacy-uids)).
 
 <a id="legacy-uids"></a>
 **Legacy UIDs and a directly authorized resolver (documented limit).** Only a resolver the registry owner
 authorizes directly can hit this; the deployed resolver passes EAS UIDs, which are unique, so it never reuses a UID.
-Because v1 UIDs have no record, such a resolver could:
+Self-replacement (`newUid == oldUid`) is rejected for every UID (`ReplacementUidEqualsOld`). Because v1 UIDs have
+no record, such a resolver could still:
 
-- replace a v1 unit with itself (`newUid == oldUid`): the UID gets a record and is marked as replaced by itself,
-  so its period can no longer be corrected (`AttestationAlreadyReplaced`);
-- build a cycle A→B→A (A a v1 UID): `getReplacementUID` then loops (A→B, B→A) and the period can no longer be
-  corrected; an indexer that follows replacement chains must stop at a UID it has already seen;
-- record a v1 UID again as a new attestation of another period: the UID gets a record for the new period, so the
-  v1 period it belonged to no longer resolves (`getAttestedPeriodUID` returns `bytes32(0)` for it) and can no longer
-  be replaced (`AttestationNotFound`).
+- **build a cycle A→B→A** (A a v1 UID): replace A with B, then B with A. A is the current attestation of its
+  period again, so `getAttestedPeriodUID` returns A although A is replaced, `getReplacementUID(A)` = B and
+  `getReplacementUID(B)` = A (the chain loops; an indexer that follows replacement chains must stop at a UID it
+  has already seen), and the period can no longer be corrected (`AttestationAlreadyReplaced(A)`);
+- **reuse a v1 UID for a different period**, either as the UID of a new attestation or as `newUid` in a
+  replacement of another period: the UID gets a record for the new period, so the v1 period it belonged to no
+  longer resolves (`getAttestedPeriodUID` returns `bytes32(0)` for it) while `getAttestedPeriodStartUID` keeps
+  returning the reused UID (the period start stays occupied). That v1 period can then neither be replaced
+  (`AttestationNotFound`) nor attested again (`PeriodStartAlreadyAttested`).
 
 This is inside the trust model (only the owner can authorize such a resolver; every write emits an event) and is
-pinned by tests in `test/RegistryUpgrade.test.ts`. The registry does **not** guard against it on purpose: telling a
-v1 UID apart needs a lookup that v2 does not have (the legacy map is keyed by period, not by UID), i.e. an extra
-reverse index or an extra cold storage read (2,100 gas) on every attestation and replacement, for a case the
-deployed resolver cannot produce.
+pinned by tests in `test/RegistryUpgrade.test.ts`. Why the remaining cases are not guarded:
+
+- Reusing a v1 UID for another period cannot be detected with a single read: the v1 map is keyed by period
+  `(projectId, from, to)`, not by UID, so it would need a UID-keyed index of all v1 attestations, which v1 never
+  wrote and which cannot be built on-chain without a backfill.
+- The cycle could be blocked by rejecting a `newUid` that was already replaced, i.e. one extra cold read of
+  `_replacedBy[newUid]` (2,100 gas) on every replacement. It was deliberately **not** added: the deployed resolver
+  cannot produce a cycle, and the cost would fall on every legitimate replacement.
 
 **Legacy units with an empty or inverted period.** v1 did not check `toTimestamp > fromTimestamp` in the registry.
 The deployed resolver always rejects such periods (`InvalidTimestamps()`: `toTimestamp` is derived as
@@ -162,10 +171,10 @@ End to end through the real EAS contracts (`EAS.attest` → resolver → registr
 | --- | --- | --- | --- | --- |
 | First attestation of a project | 1 | 564,984 | 567,619 | +2,635 |
 | New attestation (subsequent) | 1 | 513,740 | 516,375 | +2,635 |
-| Replacement | 1 | 564,917 | 585,105 | +20,188 |
+| Replacement | 1 | 564,917 | 585,127 | +20,210 |
 | First attestation of a project | 31 | 1,252,873 | 1,255,508 | +2,635 |
 | New attestation (subsequent) | 31 | 1,201,617 | 1,204,252 | +2,635 |
-| Replacement | 31 | 1,325,435 | 1,345,624 | +20,189 |
+| Replacement | 31 | 1,325,435 | 1,345,646 | +20,211 |
 
 Where the net deltas come from:
 
@@ -176,8 +185,8 @@ Where the net deltas come from:
   the UID-reuse check reads the slot that is written next, so the cold-access surcharge only moves from the
   `SSTORE` to the `SLOAD`).
 - **Replacement, about +20k.** The new UID's record goes to a fresh slot (22,100) and the old record is read
-  (2,100), while v1 only rewrote an existing period-map slot. About +1.2% on a real Polygon replacement
-  (1,719,855 gas).
+  (2,100), while v1 only rewrote an existing period-map slot. The `newUid == oldUid` check adds 22 gas (a pure
+  comparison). About +1.2% on a real Polygon replacement (1,719,855 gas).
 
 ## 2. Storage layout
 

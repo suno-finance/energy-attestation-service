@@ -410,7 +410,12 @@ The registry owner is fully trusted. Its complete list of powers:
 
 Watchers are isolated from **each other**, not from the registry owner. Every write is an on-chain event, so a misuse is visible after the fact, but nothing in the contract prevents it. Recommendation for production: make the registry owner a multisig (e.g. a Gnosis Safe) behind a timelock (e.g. OpenZeppelin `TimelockController`), so upgrades and resolver (de)authorizations are announced on-chain and can be reviewed before they execute. The resolver owner (pause only) and the energy type admin should also be multisigs.
 
-**UIDs recorded by v1 and a directly authorized resolver.** The deployed resolver passes EAS UIDs, which are unique, so it can never reuse a UID. A resolver the owner authorizes directly (power 2) can, and the registry only rejects reuse of UIDs that have a v2 record (`AttestationRecordExists`). UIDs recorded by v1 have no record, so such a resolver could: replace a v1 unit with itself (`newUid == oldUid`), build a cycle (A→B→A, where A is a v1 UID), or record a v1 UID again as a new attestation (afterwards the v1 period it belonged to can no longer be replaced: `recordReplacement` of that UID now finds its new record and reverts with `AttestationNotFound`, and `getAttestedPeriodUID` for the v1 period no longer returns it). All of this is inside the trust model (only the owner can authorize such a resolver) and visible in events. The registry does not guard against it because detecting a v1 UID would need an extra cold storage read (2,100 gas) on every attestation and replacement, for a case the deployed resolver cannot produce. See [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md#legacy-uids).
+**UIDs recorded by v1 and a directly authorized resolver.** The deployed resolver passes EAS UIDs, which are unique, so it can never reuse a UID. A resolver the owner authorizes directly (power 2) can. The registry rejects self-replacement (`newUid == oldUid`, `ReplacementUidEqualsOld`) for every UID and any reuse of a UID that has a v2 record (`AttestationRecordExists`). UIDs recorded by v1 have no record, so such a resolver could still:
+
+- build a cycle A→B→A (A a v1 UID): A becomes current again, so `getAttestedPeriodUID` returns A although `getReplacementUID(A)` = B and `getReplacementUID(B)` = A (the chain loops), and the period can no longer be corrected;
+- reuse a v1 UID for a different period (as a new attestation's UID or as `newUid` in a replacement of another period): the v1 period it belonged to no longer resolves (`getAttestedPeriodUID` returns `bytes32(0)`) while `getAttestedPeriodStartUID` keeps returning the reused UID (the start stays occupied), so that period can be neither replaced nor attested again.
+
+All of this is inside the trust model (only the owner can authorize such a resolver) and visible in events. Why it is not guarded: a v1 UID cannot be detected with a single read (the v1 map is keyed by period, not by UID, so catching reuse for another period would need a UID-keyed index of all v1 attestations, which does not exist); self-replacement is blocked for free by a pure comparison; the cycle could be blocked with one extra cold read of `_replacedBy[newUid]` (2,100 gas on every replacement), which was deliberately not added because the deployed resolver cannot produce a cycle. Details: [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md#legacy-uids).
 
 ### Role summary
 
@@ -603,7 +608,7 @@ The contract treats `watcher.owner` as a plain address — it calls `msg.sender 
 
 - Call `transferWatcherOwnership(watcherId, safeAddress)` from the current EOA, then execute `acceptWatcherOwnership(watcherId)` as a Safe transaction. Control moves only when the Safe accepts
 
-> The registry owner should also be a multisig, ideally behind a timelock — it controls upgrades, resolver authorization and deauthorization (which can halt all attestations) and watcher suspension, and through an upgrade or a directly authorized resolver it can change any watcher's data (see the [trust model](#trust-model)). The resolver owner controls the emergency pause.
+> The registry owner should also be a multisig, ideally behind a timelock — it holds the five powers of the [trust model](#trust-model): upgrades, resolver authorization (including direct writers), resolver deauthorization (which can halt all attestations), watcher suspension and ownership transfer; through an upgrade or a directly authorized resolver it can change any watcher's data. The resolver owner controls the emergency pause.
 
 ---
 
@@ -669,7 +674,7 @@ Deployed **once per network**. Holds all watcher, project, attester, and energy 
 
 Deployed as a **UUPS upgradeable proxy** (EIP-1967): the proxy address never changes; the implementation behind it can be upgraded to fix bugs or add features while preserving all on-chain state.
 
-**Ownership:** registry owner (`Ownable2Step`, renounce disabled). Only the owner can authorize/deauthorize resolvers, upgrade the implementation and suspend/unsuspend watchers. Since v2 the registry itself enforces that the project is registered on every attestation and replacement, and that its watcher is not suspended on new attestations (and on `registerProject` / `transferProject`); replacements are allowed while suspended.
+**Ownership:** registry owner (`Ownable2Step`, renounce disabled). Only the owner can upgrade the implementation, authorize resolvers (including direct writers), deauthorize resolvers (halts attestations), suspend/unsuspend watchers and transfer ownership — see the [trust model](#trust-model). Since v2 the registry itself enforces that the project is registered on every attestation and replacement, and that its watcher is not suspended on new attestations (and on `registerProject` / `transferProject`); replacements are allowed while suspended.
 
 ### `EnergyAttestationResolver.sol` — Replaceable Logic
 
@@ -827,6 +832,7 @@ Errors are reverted by the contracts. Integrations and off-chain tooling should 
 | `InvalidPeriod(fromTimestamp, toTimestamp)`                     | v2: `recordAttestation`/`recordReplacement` with `toTimestamp <= fromTimestamp` (only reachable from a non-standard resolver; the current resolver rejects it first with `InvalidTimestamps()`) |
 | `ZeroAttestationUid()`                                          | v2: `recordAttestation`/`recordReplacement` with a zero new UID (non-standard resolver only) |
 | `AttestationRecordExists(uid)`                                  | v2: the new UID already has a record (UID reuse by a non-standard resolver; EAS UIDs are unique) |
+| `ReplacementUidEqualsOld(uid)`                                  | v2: `recordReplacement` with `newUid == oldUid` (non-standard resolver only)       |
 | `WatcherIsSuspended(watcherId)`                                 | v2: new attestation, `registerProject` or `transferProject` involving a suspended watcher; `suspendWatcher` on a suspended watcher |
 | `WatcherNotSuspended(watcherId)`                                | v2: `unsuspendWatcher` on a watcher that is not suspended                          |
 | `ZeroAddress()`                                                 | v2: `transferWatcherOwnership` / `transferEnergyTypeAdmin` to `address(0)`         |
@@ -1509,7 +1515,7 @@ Checks all files in `scripts/` and `test/`. Uses `typescript-eslint` with unused
 npx hardhat test
 ```
 
-262 tests covering:
+265 tests covering:
 
 **Core Attestation & Chain Enforcement:**
 
@@ -1563,7 +1569,7 @@ npx hardhat test
 - Watcher suspension matrix (including a project-transfer laundering attempt)
 - v1 → v2 upgrade of a populated proxy: every view unchanged, legacy duplicate/replacement/lookup behavior, storage-layout diff, OpenZeppelin `validateUpgrade`
 - Gas snapshot of v1 vs v2 through the real EAS contracts (`test/Gas.test.ts`)
-- Upgrade dry-run helpers: remote chain id lookup, `KNOWN_ATTESTATION` parsing, `MAX_IDS` (`test/DryRunLib.test.ts`)
+- Upgrade dry-run helpers: remote chain id over a mock JSON-RPC server, address lookup and empty overrides, `KNOWN_ATTESTATION` parsing, `MAX_IDS` (`test/DryRunLib.test.ts`)
 
 ---
 
@@ -1594,10 +1600,10 @@ Quick lookup of available deployment and interaction scripts.
 - **Metadata URI** — only the watcher owner can update the metadata URI; use IPFS for immutable certificate snapshots
 - **Emergency pause** — call `pause()` on the resolver from the resolver owner wallet if a bug is discovered; all attestations and replacements through that resolver are blocked while paused
 - **Watcher suspension** — the registry owner can suspend a misbehaving watcher: new attestations, project registration and project transfers are blocked, replacements stay allowed, suspension itself never alters history (replacements can still change the suspended watcher's totals)
-- **Registry owner is fully trusted** — through an implementation upgrade or by authorizing an arbitrary address as a resolver (which can then call `recordAttestation` / `recordReplacement` directly), it can change any watcher's data; by deauthorizing the resolver it can halt all attestations. Watchers are isolated from each other, not from the owner. Use a multisig behind a timelock for this role (see the [trust model](#trust-model))
+- **Registry owner is fully trusted** — its five powers: upgrade the implementation (can rewrite history), authorize any address as a resolver (which can then call `recordAttestation` / `recordReplacement` directly and change any watcher's data), deauthorize resolvers (halts all attestations), suspend/unsuspend watchers, transfer ownership. Watchers are isolated from each other, not from the owner. Use a multisig behind a timelock for this role (see the [trust model](#trust-model))
 - **Registry address is permanent** — never redeploy the registry; all historical data, accumulators, and event history live behind its proxy. Its implementation can be upgraded (UUPS, owner only, storage-compatible) without moving any state
 - **Resolver is replaceable** — deploy a new resolver, authorize it, register a new schema, notify watchers of the new schema UID
-- **Contract ownership** — use `transferOwnership()` then `acceptOwnership()` (two-step via `Ownable2Step`) to hand off the registry owner role (upgrades, resolver authorization, suspension) or the resolver owner role (pause); `renounceOwnership` is permanently disabled on both contracts
+- **Contract ownership** — use `transferOwnership()` then `acceptOwnership()` (two-step via `Ownable2Step`) to hand off the registry owner role (the five powers in the [trust model](#trust-model)) or the resolver owner role (pause); `renounceOwnership` is permanently disabled on both contracts
 - **Watcher ownership** — use `transferWatcherOwnership()` + `acceptWatcherOwnership()` for key rotation; there is no recovery if the watcher owner key is lost, so use a hardware wallet or multisig
 
 ---
