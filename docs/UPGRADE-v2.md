@@ -21,9 +21,11 @@ Units throughout: energy in watt-hours (Wh); timestamps in Unix seconds (UTC); a
 
 Every attestation recorded by v2 (new attestation or replacement) stores
 `AttestationRecord { uint64 toTimestamp; uint192 energyWh; }` in one slot, keyed by its EAS UID.
-Totals above `type(uint192).max` revert with `EnergyValueTooLarge(energyWh)`.
+An attestation or replacement whose own `energyWh` (the sum of its readings) is above `type(uint192).max`
+reverts with `EnergyValueTooLarge(energyWh)`; the accumulators stay `uint256` and are not capped.
 
-- `getAttestationRecord(uid) → (toTimestamp, energyWh)`; `(0, 0)` for unknown UIDs and for attestations
+- `getAttestationRecord(uid) → (uint64 toTimestamp, uint256 energyWh)`: the ABI widens the stored `uint192` to
+  `uint256` (both statements are true: `uint192` in storage, `uint256` in the return type). `(0, 0)` for unknown UIDs and for attestations
   recorded by v1. Replaced UIDs keep their record (history).
 - `hasAttestationRecord(uid) → bool`.
 - The v1 map `[projectId][fromTimestamp][toTimestamp] → uid` (`_attestedPeriods`) is **no longer written**.
@@ -137,26 +139,49 @@ suspending a suspended watcher reverts with `WatcherIsSuspended`, unsuspending a
   unsuspends after verifying. Consequently the suspended watcher's per-project and per-watcher totals **can still
   change** during the suspension (through replacements); they stay excluded from any global figure an indexer
   computes for suspended watchers. Attester management, project metadata, deregistration and ownership proposals
-  also stay allowed. Suspension belongs to the watcher, not to its owner address.
+  also stay allowed, and so does accepting a pending ownership proposal (`acceptWatcherOwnership` has no suspension
+  check): suspension belongs to the watcher, not to its owner address, so a new owner inherits it.
+- `reason` is a `string` (no length limit in the contract; it is only emitted). Suspending an unknown watcher reverts
+  with `WatcherNotRegistered(watcherId)`.
 - Cost: one cold `SLOAD` of a new slot on every new attestation (2,100 gas, measured from the opcode trace).
 
 ### Trust model (unchanged by v2)
 
 The registry owner is fully trusted. Its powers (same list as the README trust model):
 
-1. **Upgrade the implementation** — a new implementation can rewrite any storage (history included).
+1. **Upgrade the implementation** — a new implementation can rewrite any storage (history included). The only
+   event is the proxy's `Upgraded(implementation)`: storage changes made by the new code (or by a later upgrade)
+   emit nothing unless that code chooses to.
 2. **Authorize any address as a resolver** — it can then call `recordAttestation` / `recordReplacement` directly,
    without EAS and without the resolver's checks, append or replace attestations of any project and move its totals
    (and reuse v1 UIDs, see [Legacy UIDs](#legacy-uids)).
 3. **Deauthorize any resolver** — removing the deployed resolver halts or censors every new attestation and
    replacement protocol-wide; it does not rewrite history.
-4. **Suspend / unsuspend watchers** — censors one watcher's new attestations and project moves; no history change.
+4. **Suspend / unsuspend watchers** — censors one watcher's new attestations, `registerProject` under it and project
+   moves from or to it; no history change.
 5. **Transfer ownership** (two-step); renouncing is disabled.
 
-Watchers are isolated from each other, not from the owner; every such write is visible on-chain as an event, but
-nothing prevents it. Recommendation: make the registry owner a multisig (e.g. a Gnosis Safe) behind a timelock
-(e.g. OpenZeppelin `TimelockController`), so upgrades and resolver (de)authorizations are announced and reviewable
-before they execute.
+Two more roles are trusted for narrower powers: the **energy type admin** (`registerEnergyType` / `removeEnergyType`;
+removing an id and registering it again relabels every project of that id) and the **resolver owner** (`pause()` /
+`unpause()` of the resolver: blocks every new attestation and replacement through it, not revocations).
+
+Watchers are isolated from each other, not from the owner. Powers 2–5 and both other roles act through calls that
+emit events; power 1 leaves only `Upgraded`, so what an upgrade changed is visible only by reading the new code and
+comparing state (section 4 and `scripts/registry-v2-snapshot.ts`). Nothing in the contracts prevents any of it.
+
+**Holders (as of the v1 deployment; always confirm on-chain).** On Polygon and Celo the registry owner and the
+energy type admin are the EOA `0x8713fDa9330B0326ee209e680Bd1feF8DA8519f9`, which also deployed every contract
+(`deployment-addresses.json`, `deployer`) and so was the resolver's first owner (`Ownable(msg.sender)`). Amoy has the
+same deployer; its role holders are not verified here. No timelock is deployed on any network. Read the current
+holders with `registry.owner()`, `registry.pendingOwner()`, `registry.getEnergyTypeAdmin()`,
+`registry.getPendingEnergyTypeAdmin()` (v2 only), `resolver.owner()`, `resolver.pendingOwner()` and
+`resolver.paused()`, e.g. on the explorer's "Read as Proxy" tab or with Foundry's `cast call <registry proxy> "owner()(address)" --rpc-url <rpc>`;
+`npm run registry-v2:snapshot` records the registry ones. Recommendation: move the registry owner to a multisig
+(e.g. a Gnosis Safe) behind a timelock (e.g. OpenZeppelin `TimelockController`), so upgrades and resolver
+(de)authorizations are announced and reviewable before they execute; the energy type admin and resolver owner should
+also be multisigs. With a timelock the upgrade calldata of section 3 is unchanged: the Safe schedules it on the
+timelock (`schedule(target = proxy, value = 0, data, predecessor = 0x0, salt, delay)`) and executes it after the
+delay (`execute(...)` with the same arguments).
 
 ### Removed
 
@@ -223,29 +248,79 @@ proposals, no suspended watchers, no records for v1 attestations.
 The upgrade is a single call on the **proxy** from the registry owner:
 `upgradeToAndCall(newImplementation, 0x)` (selector `0x4f1ef286`). No initializer runs (`data` is empty).
 
+**Source.** "This commit" means the git commit that contains this version of the document: build, deploy, dry-run
+and verify from that same checkout, and record its hash (`git rev-parse HEAD`, also printed by the deploy script)
+in the upgrade record. No tag is created by this repository. All signatures, selectors and topics are in
+[docs/ABI.md](ABI.md) (generated from the compiled contracts; `abi/*.json` are the full ABIs).
+
+**Order across networks.** Amoy first (rehearsal of every step below), then Celo, then Polygon. Before moving to the
+next network, the previous one has passed step 6 and has recorded at least one regular attestation through EAS under
+v2. How long to wait between networks (the soak) is the owner's decision.
+
+**No resolver pause is needed.** The upgrade is one transaction; every attestation is executed entirely by v1 or
+entirely by v2, depending on its position relative to that transaction. The resolver calls the same functions with
+the same signatures on both (section 1, "Unchanged"), v2 handles units recorded by v1 (legacy fallback) and the
+storage layout is compatible (section 2). An attestation in the same block before the upgrade is a v1 unit; one after
+it is a v2 unit.
+
+**Keys.** Only steps 2 and 5 sign. Steps 0, 1, 3 and 6 read the chain through an RPC URL and use no key: run them
+without `--network`, and leave `PRIVATE_KEY_DEPLOYER` / `PRIVATE_KEY_WATCHER` unset (Hardhat resolves those
+configuration variables only for `--network amoy|celo|polygon`).
+
 0. **Pre-upgrade check (read-only): legacy units with `toTimestamp <= fromTimestamp`.** First list every resolver
    the registry has ever authorized: the `ResolverAuthorized(resolver)` events of the proxy (block explorer
    "Events" tab, or `eth_getLogs` with `address` = proxy and `topics[0]` = `keccak256("ResolverAuthorized(address)")`
-   from the proxy's deployment block). If the only addresses are deployed `EnergyAttestationResolver` contracts,
+   = `0x2c3901e3fb770eb03de86a9d260bd78efb1582f427318c892172df56e3198119`, from the proxy's deployment block: the
+   block of the proxy's first `Upgraded` log, which the `ERC1967Proxy` constructor emits, or the creation transaction
+   on the explorer; this repository does not record it). If the only addresses are deployed `EnergyAttestationResolver` contracts,
    no such unit can exist and the check is done. Otherwise scan the proxy's `EnergyAttested` events (or the
    subgraph's `energyAttestations { id fromTimestamp toTimestamp }`, paginated; The Graph cannot compare two
    fields in a filter, so compare client-side) and list any with `toTimestamp <= fromTimestamp`. Such units cannot
-   be replaced after the upgrade (see [Legacy units with an empty or inverted period](#legacy-inverted-periods)); decide what to
-   do with them before upgrading.
-1. **Deploy the v2 implementation** from any funded account (the implementation is inert: its constructor
-   calls `_disableInitializers()` and anyone deploying it gains no rights). Build from this commit with the
-   repo's compiler settings (solc 0.8.28, optimizer 200 runs, `viaIR`, `cancun`) and verify it on the block
-   explorer. This repository does not ship a deploy script for the implementation alone (follow-up).
-2. **Dry run** on an in-memory fork — no key is used and nothing is broadcast:
+   be replaced after the upgrade (see [Legacy units with an empty or inverted period](#legacy-inverted-periods)). What
+   the contracts allow: leave them (they stay counted and stay current, but frozen), or, **before** the upgrade, have
+   the same directly authorized resolver replace them under v1 (same period; v1 has no `InvalidPeriod` check) with
+   the energy the owner decides, e.g. 0 Wh. Choosing is the owner's decision.
+1. **Snapshot (read-only, no key).** Record the state the verification compares against, and the rollback target:
+
+   ```bash
+   MODE=snapshot RPC_URL=<rpc url of the target chain> \
+   npx hardhat run scripts/registry-v2-snapshot.ts        # or: RPC_URL=... npm run registry-v2:snapshot
+   ```
+
+   It reads, at the latest block: `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()`, the next ids,
+   `isAuthorizedResolver(<resolver>)`, every watcher and project (all IDs, no cap), energy types 0–255, and the
+   EIP-1967 implementation slot, and writes `registry-snapshot-<chainId>-<block>.json` (or `SNAPSHOT_FILE`). It prints
+   the **current implementation = ROLLBACK TARGET** and whether its code is the v1 baseline of this repository, and the
+   pending registry owner (a pending `transferOwnership` proposal survives the upgrade: if it is not intended, cancel it
+   first with `transferOwnership(address(0))`, which OpenZeppelin `Ownable2Step` allows, or complete it). `REGISTRY_ADDRESS` / `RESOLVER_ADDRESS` default to `deployment-addresses.json` for the RPC's
+   chain id; optional `PROBE_ADDRESSES=0xA,0xB` also records those addresses' attester rights for every watcher and
+   project (attester sets cannot be enumerated by a view). Keep the file with the upgrade record. Take it shortly
+   before step 5; activity in between is expected and handled in step 6.
+2. **Deploy the v2 implementation** from any funded account (the implementation is inert: its constructor
+   calls `_disableInitializers()` and anyone deploying it gains no rights):
+
+   ```bash
+   npm run deploy:registry-v2-impl:amoy      # or :celo / :polygon
+   # = npx hardhat run scripts/deploy-registry-v2-impl.ts --network amoy
+   ```
+
+   It signs with `PRIVATE_KEY_DEPLOYER` (the network's first account), refuses unless the RPC reports the network's
+   chain id (Amoy 80002, Celo 42220, Polygon 137) and the working tree is clean (`ALLOW_DIRTY=1` overrides, never for
+   production), deploys `EnergyRegistry` with the repo's compiler settings (solc 0.8.28, optimizer 200 runs, `viaIR`,
+   `cancun`; no constructor arguments) and prints the source commit, the implementation address, the deploy
+   transaction and the verify command, `npx hardhat verify --network <network> <implementation>` (needs
+   `ETHERSCAN_API_KEY`). Run that command. It never touches the proxy.
+3. **Dry run** on an in-memory fork — no key is used and nothing is broadcast:
 
    ```bash
    FORK_URL=<rpc url of the target chain> \
    REGISTRY_ADDRESS=<registry proxy> \
-   NEW_IMPLEMENTATION=<deployed v2 implementation> \
+   NEW_IMPLEMENTATION=<implementation from step 2> \
    npx hardhat run scripts/upgrade-registry-dry-run.ts
    ```
 
-   The in-process fork itself reports Hardhat's chain id (31337), so the script reads the **remote** chain id
+   Do not pass `--network`: the script forks inside the in-process Hardhat network. That fork itself reports
+   Hardhat's chain id (31337), so the script reads the **remote** chain id
    from `FORK_URL` (one read-only `eth_chainId` call) and uses it both for the address lookup and for the
    `chainId` of the printed transaction.
 
@@ -255,27 +330,50 @@ The upgrade is a single call on the **proxy** from the registry owner:
    fork only: a throwaway impersonated account registers a watcher and a project and submits one attestation
    through EAS **under v1** (the known v1 attestation); the owner is impersonated and the upgrade executes; every
    check of section 4 runs; finally a new attestation and a replacement of the v1 attestation go **through EAS
-   under v2** and their records, totals and chain tip are checked. Any failed check exits with code 1.
+   under v2** and their records, totals and chain tip are checked. Exit code 0 = every check passed, 1 = a check
+   failed or the script stopped with an error.
    The resolver, EAS and schema UID are read from `deployment-addresses.json` for Polygon (137), Celo (42220)
    and Amoy (80002); override them with `RESOLVER_ADDRESS`, `EAS_ADDRESS`, `SCHEMA_UID`. The script stops if
    the proxy, resolver or EAS address has no code. Optional
    `KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid` adds the v1-lookup checks for a real attestation
    (the uid is compared case-insensitively). The before/after comparison covers watcher and project IDs
    1–`MAX_IDS` (default 200); when more exist, the script prints a `WARNING` naming the skipped range and the
-   `MAX_IDS` value that covers all, and the affected check labels say `SOME IDS SKIPPED`.
+   `MAX_IDS` value that covers all, and the affected check labels say `SOME IDS SKIPPED`. That is not a failure
+   (exit code 0 if the covered IDs pass); rerun with the printed `MAX_IDS` (step 6 has no cap).
    Without `FORK_URL` it runs a self-contained local demo; without `NEW_IMPLEMENTATION` it deploys an
    implementation on the fork only and the printed calldata is illustrative.
-3. **Send the transaction** from the owner: with an EOA, call `upgradeToAndCall(newImplementation, "0x")`
+4. **Compare** the dry-run `data` with `upgradeToAndCall(<implementation from step 2>, 0x)` and the `to` with the
+   proxy of the table above. Selector `0x4f1ef286`.
+5. **Send the transaction** from the owner: with an EOA, call `upgradeToAndCall(newImplementation, "0x")`
    on the proxy; with a Safe, use the Transaction Builder with `to` = proxy, `value` = 0 and the printed `data`
    (or the contract method `upgradeToAndCall` with `newImplementation` and `data = 0x`). Compare the
-   calldata the Safe shows with the dry-run output before signing.
-4. Run the post-upgrade checklist on the real chain.
+   calldata the Safe shows with the dry-run output before signing. Behind a timelock, schedule and execute the same
+   call (see the trust model above).
+6. **Verify (read-only, no key)** against the step-1 snapshot:
+
+   ```bash
+   MODE=verify RPC_URL=<rpc url> SNAPSHOT_FILE=<file from step 1> NEW_IMPLEMENTATION=<implementation> \
+   [KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid] \
+   npx hardhat run scripts/registry-v2-snapshot.ts        # or: npm run registry-v2:verify
+   ```
+
+   It re-reads every snapshot value at the latest block and reads the proxy's logs between the two blocks
+   (`LOG_CHUNK` blocks per `eth_getLogs`, default 2000). Values that a registry event in that range can have changed
+   (normal activity, e.g. a new attestation moves its project and watcher) are listed as **skipped**; every other
+   value must be equal, and an event the script cannot attribute fails the run. Then it runs the v2 checks of
+   section 4. Exit codes: **0** = pass, **1** = a check failed (each line is printed `[ok]` / `[FAIL]`),
+   **2** = usage, configuration or RPC error (nothing was verified; fix and rerun). Finally, the next regular
+   attestation through EAS must succeed and `getAttestationRecord(newUid)` must return its values.
+
+If step 6 fails, compare the failing values with the snapshot and decide between a fix-forward upgrade and the
+rollback of section 5. The rollback target is `meta.implementation` of the step-1 snapshot file.
 
 ## 4. Post-upgrade verification (read-only)
 
-The dry-run script runs these checks on the fork (the last item as its end-to-end step). On the real chain they
-are read-only calls, except the last one, which is the next regular attestation; "unchanged" there means equal to
-the values read just before the upgrade.
+The dry-run script runs these checks on the fork (the last item as its end-to-end step). On the real chain
+`scripts/registry-v2-snapshot.ts` (`MODE=verify`, section 3 step 6) runs all of them except the last one, which is
+the next regular attestation; "unchanged" there means equal to the step-1 snapshot, except values changed by registry
+events after it.
 
 - `eth_getStorageAt(proxy, 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)` = new implementation,
   and the upgrade transaction emitted exactly one `Upgraded(newImplementation)` event from the proxy.
@@ -298,7 +396,11 @@ the values read just before the upgrade.
 
 ## 5. Rollback notes
 
-- UUPS can be upgraded again by the owner (to a fixed v2.x, or back to the v1 implementation address).
+- UUPS can be upgraded again by the owner (to a fixed v2.x, or back to the v1 implementation address). The v1
+  implementation address of each network is the `meta.implementation` of the step-1 snapshot (it was
+  `registryImpl` in `deployment-addresses.json` at the v1 deployment: Polygon and Celo
+  `0xaC3781838d7c1304329768E95D4F9FA5BeC18E7B`, Amoy `0x1e951f46F74cce1fA0b14ca0FbDB039d944469fB`; the snapshot is
+  authoritative). The rollback is `upgradeToAndCall(<that address>, 0x)` from the owner.
 - State written by v2 stays in storage after any later upgrade: per-UID records, suspension flags and pending
   proposals remain in slots 22–25. A v1 implementation ignores them, but **v1 does not know that v2 stopped writing
   the `[project][from][to]` map**: after attestations recorded by v2, a rollback to v1 would see those periods as
@@ -322,7 +424,7 @@ only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips t
 
 - **Subgraph**: new events `WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`,
   `EnergyTypeAdminTransferStarted` are handled; `WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred` now fire
-  on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team); only the current pending owner/admin is indexed, not proposal history. Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
+  on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team); only the current pending owner/admin is indexed, not proposal history. Its handlers also index v1 history correctly (v1 events keep their signatures; `subgraph/tests/` replays real Polygon events recorded under v1), so deploy and sync it **before** the on-chain upgrade of each network: it then follows the upgrade without a gap. A v1 subgraph left running after the upgrade ignores the new events (suspensions, proposals). Deploying needs `GRAPH_DEPLOY_KEY` of the Studio account that owns the three subgraphs (README, "Subgraph development"). Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
   "Suspension and global totals"). The version label stays 0.0.6 (never deployed) and ships with the v2 handlers.
 - **SDK**: the one-step transfer calls now only propose; add the accept calls, the new views, events and errors, and
   drop `EnergyRevoked`.
