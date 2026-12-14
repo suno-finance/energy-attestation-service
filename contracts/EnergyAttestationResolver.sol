@@ -8,10 +8,15 @@ import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 import { IEnergyRegistry } from "./IEnergyRegistry.sol";
 
 /// @title EnergyAttestationResolver
-/// @notice EAS resolver that validates energy attestations and delegates all state reads/writes
-///         to EnergyRegistry. Stateless beyond the registry address — can be replaced without
-///         migrating any company or project data. Multiple resolver versions can run concurrently
-///         during a migration window; pause this contract to end the old version.
+/// @notice EAS resolver that validates energy attestations and delegates all attestation state
+///         reads/writes to EnergyRegistry. Its own state is limited to the immutable registry
+///         address, its owner/pending owner (Ownable2Step) and the paused flag (Pausable); it holds
+///         no watcher, project or energy data, so it can be replaced without migrating any data.
+///         Multiple resolver versions can run concurrently during a migration window; pause this
+///         contract to end the old version.
+/// @dev Units: energy in Wh; timestamps in Unix seconds (UTC). Derived period:
+///      toTimestamp = fromTimestamp + readingCount * readingIntervalMinutes * 60 (exclusive end);
+///      reading i covers [from + i*interval, from + (i+1)*interval). energyWh = sum(readings).
 contract EnergyAttestationResolver is SchemaResolver, Ownable2Step, Pausable {
     // ──────────────────────────────────────────────
     //  State
@@ -93,7 +98,7 @@ contract EnergyAttestationResolver is SchemaResolver, Ownable2Step, Pausable {
 
     // ──────────────────────────────────────────────
     //  Admin: Pause (contract owner only)
-    //  Use pause() to end a migration window — companies must then use the new schema UID.
+    //  Use pause() to end a migration window — watchers must then use the new schema UID.
     // ──────────────────────────────────────────────
 
     function pause() external onlyOwner {
@@ -138,6 +143,9 @@ contract EnergyAttestationResolver is SchemaResolver, Ownable2Step, Pausable {
     /// @param newToTimestamp The derived toTimestamp of the new attestation.
     /// @param newEnergyWh The computed total energy from the new attestation's readings.
     /// @param metadataURI Optional URI with proof/audit context for the new attestation.
+    /// @param newReadings The new attestation's per-interval readings in Wh (forwarded to the registry event).
+    ///      The old attestation's total (sum of its readings) is passed as oldEnergyWh; registry v2 only
+    ///      uses it for attestations recorded before its upgrade and otherwise subtracts its own record.
     /// @dev Reverts with ReplacementProjectMismatch if the old attestation is for a different project.
     ///      Reverts with ReplacementPeriodMismatch if the period (from/to timestamps) differs.
     function _handleReplacement(
@@ -205,9 +213,10 @@ contract EnergyAttestationResolver is SchemaResolver, Ownable2Step, Pausable {
         return true;
     }
 
-    /// @notice EAS hook called on revocation attempts. Always reverts — direct revocations are
-    ///         blocked to preserve the sequential attestation chain. Use the replacement mechanism
-    ///         (submit a new attestation with refUID pointing to the old one) instead.
+    /// @notice EAS hook called on revocation attempts. Reverts with DirectRevocationBlocked for any
+    ///         attestation that has not been replaced (current attestations), preserving the sequential
+    ///         chain; use the replacement mechanism (a new attestation with refUID pointing to the old one).
+    ///         Revoking an attestation that the registry already marks as replaced is allowed.
     function onRevoke(
         Attestation calldata attestation,
         uint256 /*value*/
