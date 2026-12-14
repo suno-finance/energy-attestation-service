@@ -7,39 +7,19 @@
 //
 // Signer: the first account of the named network in hardhat.config.ts (configuration variable
 // PRIVATE_KEY_DEPLOYER), like scripts/deploy.ts. Any funded account works; it does not need to be the
-// registry owner. Refuses to run unless the RPC reports the network's chain id (amoy 80002, celo 42220,
-// polygon 137) and the git working tree is clean (the printed commit hash is the source of the bytecode).
+// registry owner. hardhat.config.ts lists PRIVATE_KEY_DEPLOYER and PRIVATE_KEY_WATCHER as the network's accounts,
+// so both configuration variables must resolve for --network (PRIVATE_KEY_WATCHER signs nothing here). Refuses to run unless the RPC reports the network's chain id (amoy 80002, celo 42220,
+// polygon 137) and the git working tree is clean (the printed commit hash is the source of the bytecode);
+// untracked registry-snapshot-*.json files are ignored. ALLOW_DIRTY=1 is accepted on amoy only, with a warning.
 import hre from "hardhat";
 import { execFileSync } from "node:child_process";
-import { checkNetwork, checkSource, verifyCommand } from "./deploy-impl-lib.js";
+import { deployImplementation } from "./deploy-impl-lib.js";
 
 async function main() {
   const commit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  const dirty = execFileSync("git", ["status", "--porcelain"], { encoding: "utf8" }).split("\n").filter((l) => l.trim() !== "");
-  checkSource(commit, dirty, process.env.ALLOW_DIRTY === "1");
-
+  const porcelainLines = execFileSync("git", ["status", "--porcelain"], { encoding: "utf8" }).split("\n");
   const connection = await hre.network.connect();
-  const { ethers, networkName } = connection;
-  const chainId = (await ethers.provider.getNetwork()).chainId;
-  checkNetwork(networkName, chainId);
-
-  const [deployer] = await ethers.getSigners();
-  console.log(`Network         : ${networkName} (chain ${chainId})`);
-  console.log(`Source commit   : ${commit}`);
-  console.log(`Deployer        : ${deployer.address} (needs gas only; gains no rights)`);
-
-  const factory = await ethers.getContractFactory("EnergyRegistry");
-  const implementation = await factory.deploy();
-  await implementation.waitForDeployment();
-  const address = await implementation.getAddress();
-  const receipt = await implementation.deploymentTransaction()!.wait();
-  console.log(`Implementation  : ${address}`);
-  console.log(`Deploy tx       : ${receipt!.hash} (block ${receipt!.blockNumber}, gas ${receipt!.gasUsed})`);
-  console.log(`\nVerify the source on the block explorer:\n  ${verifyCommand(networkName, address)}`);
-  console.log(
-    `\nNext (docs/UPGRADE-v2.md §3): dry run with NEW_IMPLEMENTATION=${address}, then the owner sends ` +
-      `upgradeToAndCall(${address}, 0x) to the registry proxy. Record the commit hash above with the address.`
-  );
+  await deployImplementation(connection as never, { commit, porcelainLines, allowDirty: process.env.ALLOW_DIRTY === "1" });
 }
 
 main().catch((error) => {

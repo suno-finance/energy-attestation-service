@@ -9,6 +9,8 @@ artifacts
 deployments
 context
 /energy-attestation-sdk-js
+# Pre-upgrade snapshots written by scripts/registry-v2-snapshot.ts (keep them with the upgrade record)
+registry-snapshot-*.json
 # CI test report
 junit.xml
 .DS_Store
