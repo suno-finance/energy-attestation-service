@@ -303,3 +303,10 @@ export function replaceRaw(
   ev.parameters.push(param("newReadings", ethereum.Value.fromUnsignedBigIntArray(new Array<BigInt>())));
   handleEnergyReplaced(ev);
 }
+
+export function registerEnergyType(id: i32, name: string): void {
+  let et = changetype<EnergyTypeRegistered>(mockEvent());
+  et.parameters.push(param("id", u(id)));
+  et.parameters.push(param("name", ethereum.Value.fromString(name)));
+  handleEnergyTypeRegistered(et);
+}

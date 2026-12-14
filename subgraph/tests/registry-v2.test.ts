@@ -14,6 +14,7 @@ import {
   generatedOn,
   ownershipStarted,
   ownershipTransferred,
+  registerEnergyType,
   registerProject,
   registerWatcher,
   replace,
@@ -31,6 +32,21 @@ const DAY: i64 = 86400;
 
 function n(v: i64): BigInt {
   return BigInt.fromI64(v);
+}
+
+let firstSuspensionId = "";
+function suspensionIdAt(i: i32): string {
+  return firstSuspensionId;
+}
+
+// Watcher 1 / project 1 (solar, 1000 Wh), watcher 2 (no project), watcher 3 / project 3 (consumer, 250 Wh)
+function seedSimple(): void {
+  setupProject(1, 1, SOLAR);
+  registerWatcher(2);
+  registerWatcher(3);
+  registerProject(3, 3, 0);
+  attest(1, uid(1), JAN1_0500Z, JAN1_0500Z + DAY, n(1000), SOLAR, big([1000]));
+  attest(3, uid(3), JAN1_0500Z, JAN1_0500Z + DAY, n(250), 0, big([250]));
 }
 
 function protocol(): Protocol {
@@ -179,10 +195,20 @@ describe("suspension and global totals", () => {
 
   test("a second suspension episode creates its own history entry", () => {
     suspend(1, "first");
+    firstSuspensionId = Watcher.load("1")!.activeSuspension!;
     unsuspend(1);
     suspend(1, "second");
+    let firstId = suspensionIdAt(0);
     assert.stringEquals("second", Watcher.load("1")!.suspendedReason!);
     assert.bigIntEquals(n(400), protocol().totalGeneratedWh);
+    let secondId = Watcher.load("1")!.activeSuspension!;
+    assert.assertTrue(firstId != secondId);
+    let first = WatcherSuspension.load(firstId)!;
+    assert.stringEquals("first", first.reason);
+    assert.assertTrue(first.unsuspendedAt !== null);
+    let second = WatcherSuspension.load(secondId)!;
+    assert.stringEquals("second", second.reason);
+    assert.assertTrue(second.unsuspendedAt === null);
   });
 
   test("global totals never go negative even if the index is inconsistent", () => {
@@ -221,6 +247,90 @@ describe("suspension and global totals", () => {
     suspend(2, "a");
     assert.bigIntEquals(n(0), protocol().totalGeneratedWh);
     assert.i32Equals(1, protocol().totalAttestations);
+  });
+});
+
+describe("suspension edge cases", () => {
+  beforeEach(() => {
+    clearStore();
+  });
+
+  test("self-transfer of a generator project leaves every figure unchanged", () => {
+    seedSimple();
+    transferProject(1, 1, 1);
+    let w = Watcher.load("1")!;
+    assert.bigIntEquals(n(1000), w.totalGeneratedWh);
+    assert.i32Equals(1, w.attestationCount);
+    assert.i32Equals(1, w.projectCount);
+    assert.bigIntEquals(n(1000), WatcherEnergyTypeTotal.load("1-1")!.totalGeneratedWh);
+    assert.bigIntEquals(n(1000), protocol().totalGeneratedWh);
+    assert.stringEquals("1", Project.load("1")!.watcher);
+  });
+
+  test("self-transfer of a consumer project, then suspend and unsuspend, keeps the consumed total", () => {
+    seedSimple();
+    transferProject(3, 3, 3);
+    assert.bigIntEquals(n(250), Watcher.load("3")!.totalConsumedWh);
+    assert.i32Equals(1, Watcher.load("3")!.projectCount);
+    suspend(3, "a");
+    assert.bigIntEquals(n(0), protocol().totalConsumedWh);
+    unsuspend(3);
+    assert.bigIntEquals(n(250), protocol().totalConsumedWh);
+    assert.i32Equals(2, protocol().totalAttestations);
+  });
+
+  test("a watcher with two energy types: suspend and unsuspend move each type separately", () => {
+    registerEnergyType(2, "wind");
+    setupProject(1, 1, SOLAR);
+    registerProject(2, 1, 2);
+    registerWatcher(2);
+    registerProject(3, 2, SOLAR);
+    attest(1, uid(1), JAN1_0500Z, JAN1_0500Z + DAY, n(1000), SOLAR, big([1000]));
+    attest(2, uid(2), JAN1_0500Z, JAN1_0500Z + DAY, n(300), 2, big([300]));
+    attest(3, uid(3), JAN1_0500Z, JAN1_0500Z + DAY, n(40), SOLAR, big([40]));
+    assert.bigIntEquals(n(1040), solar().totalGeneratedWh);
+    assert.bigIntEquals(n(300), EnergyType.load("2")!.totalGeneratedWh);
+    assert.bigIntEquals(n(1340), protocol().totalGeneratedWh);
+
+    suspend(1, "a");
+    assert.bigIntEquals(n(40), solar().totalGeneratedWh);
+    assert.bigIntEquals(n(0), EnergyType.load("2")!.totalGeneratedWh);
+    assert.bigIntEquals(n(40), protocol().totalGeneratedWh);
+    replace(2, uid(2), uid(12), JAN1_0500Z, JAN1_0500Z + DAY, n(300), n(500), big([500]));
+    assert.bigIntEquals(n(0), EnergyType.load("2")!.totalGeneratedWh);
+
+    unsuspend(1);
+    assert.bigIntEquals(n(1040), solar().totalGeneratedWh);
+    assert.bigIntEquals(n(500), EnergyType.load("2")!.totalGeneratedWh);
+    assert.bigIntEquals(n(1540), protocol().totalGeneratedWh);
+  });
+
+  test("defensive path: a transfer event from an active watcher to a suspended one", () => {
+    seedSimple();
+    suspend(2, "a");
+    assert.bigIntEquals(n(1000), protocol().totalGeneratedWh);
+    transferProject(1, 1, 2);
+    // the project left an active watcher for a suspended one: its Wh leave the globals
+    assert.bigIntEquals(n(0), protocol().totalGeneratedWh);
+    assert.bigIntEquals(n(0), solar().totalGeneratedWh);
+    assert.i32Equals(1, protocol().totalAttestations);
+    assert.bigIntEquals(n(1000), Watcher.load("2")!.totalGeneratedWh);
+    unsuspend(2);
+    assert.bigIntEquals(n(1000), protocol().totalGeneratedWh);
+    assert.i32Equals(2, protocol().totalAttestations);
+  });
+
+  test("defensive path: a transfer event from a suspended watcher to an active one", () => {
+    seedSimple();
+    suspend(1, "a");
+    transferProject(1, 1, 2);
+    // the project joined an active watcher: its Wh enter the globals again
+    assert.bigIntEquals(n(1000), protocol().totalGeneratedWh);
+    assert.bigIntEquals(n(0), Watcher.load("1")!.totalGeneratedWh);
+    assert.bigIntEquals(n(1000), Watcher.load("2")!.totalGeneratedWh);
+    unsuspend(1);
+    assert.bigIntEquals(n(1000), protocol().totalGeneratedWh);
+    assert.i32Equals(2, protocol().totalAttestations);
   });
 });
 
@@ -294,10 +404,10 @@ describe("timestamps beyond 2^63", () => {
     assert.bigIntEquals(n(100), generatedOn(1, JAN1_0500Z));
   });
 
-  test("a fallback period spanning absurdly many days is skipped, not looped", () => {
+  test("a fallback period spanning absurdly many days is skipped: totals follow, no snapshot entity", () => {
     attestRaw(1, uid(5), n(JAN1_0500Z), n(JAN1_0500Z + 5000000000), n(70), SOLAR);
     assert.bigIntEquals(n(70), protocol().totalGeneratedWh);
-    assert.bigIntEquals(n(0), generatedOn(1, JAN1_0500Z));
+    assert.entityCount("DailyEnergySnapshot", 0);
   });
 });
 
