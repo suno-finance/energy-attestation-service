@@ -15,9 +15,10 @@
 //      The chain id is read from FORK_URL (eth_chainId; the in-process fork itself reports 31337) and
 //      is used for the address lookup and the printed transaction. The resolver, EAS and schema UID
 //      come from deployment-addresses.json for that chain (Polygon 137, Celo 42220, Amoy 80002);
-//      override with RESOLVER_ADDRESS, EAS_ADDRESS, SCHEMA_UID.
+//      override with RESOLVER_ADDRESS, EAS_ADDRESS, SCHEMA_UID (empty values count as unset).
 //      Optional KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid adds the v1-lookup checks
-//      for a real attestation recorded on the live chain (uid compared case-insensitively).
+//      for a real attestation recorded on the live chain (uid compared case-insensitively); it is
+//      refused without FORK_URL.
 //      Optional MAX_IDS (default 200): how many watcher and project IDs the before/after comparison
 //      covers; a warning is printed when IDs beyond the cap are skipped.
 //   2. Local demo (no FORK_URL): deploys EAS, the v1 baseline (test fixture) behind a proxy and the
@@ -147,7 +148,14 @@ async function attestThroughEas(
 }
 
 async function main() {
-  const forkUrl = process.env.FORK_URL;
+  const forkUrl = process.env.FORK_URL?.trim() || undefined;
+  // Parse KNOWN_ATTESTATION up front so a malformed value fails before any work; it describes a real
+  // attestation on the live chain, so it is meaningless (and refused) in the local demo.
+  const knownRaw = process.env.KNOWN_ATTESTATION?.trim() || undefined;
+  if (knownRaw && !forkUrl) {
+    throw new Error("KNOWN_ATTESTATION refers to a real attestation on the live chain and needs FORK_URL; unset it for the local demo.");
+  }
+  const known = knownRaw ? parseKnownAttestation(knownRaw) : undefined;
   const connection = forkUrl
     ? await hre.network.create({ network: "default", override: { forking: { url: forkUrl } } })
     : await hre.network.create("default");
@@ -275,9 +283,8 @@ async function main() {
     ["hasAttestationRecord(0x0) = false", (await registry.hasAttestationRecord(toBeHex(0, 32))) === false],
     ["UPGRADE_INTERFACE_VERSION() = 5.0.0", (await registry.UPGRADE_INTERFACE_VERSION()) === "5.0.0"],
   ];
-  const knownReal = process.env.KNOWN_ATTESTATION;
-  if (knownReal) {
-    const k = parseKnownAttestation(knownReal);
+  if (known) {
+    const k = known;
     checks.push(
       [
         `KNOWN_ATTESTATION: getAttestedPeriodUID(${k.projectId}, ${k.fromTimestamp}, ${k.toTimestamp}) = ${k.uid}`,

@@ -2,16 +2,45 @@
 import { describe, it } from "mocha";
 import { expect } from "chai";
 import { readFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import {
   DEFAULT_MAX_IDS,
   maxIdsFromEnv,
   parseKnownAttestation,
+  remoteChainId,
   resolveForkStack,
   sameBytes32,
 } from "../scripts/dry-run-lib.js";
 
 const deployments = JSON.parse(readFileSync("deployment-addresses.json", "utf8")) as Record<string, Record<string, string>>;
 const PROXY = "0xA5B5f895091d79d1f099531cDB8cb896F17ec4C1";
+
+/** Message of the error a promise rejects with ("" if it resolves). */
+async function rejection(promise: Promise<unknown>): Promise<string> {
+  try {
+    await promise;
+    return "";
+  } catch (error) {
+    return (error as Error).message;
+  }
+}
+
+/** Tiny local JSON-RPC mock: answers every request with the given status and body; records the requests. */
+async function mockRpc(status: number, body: unknown): Promise<{ url: string; requests: unknown[]; server: Server }> {
+  const requests: unknown[] = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      requests.push(JSON.parse(raw));
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, requests, server };
+}
 
 describe("Dry-run helpers", function () {
   it("resolveForkStack uses the REMOTE chain id for the deployment-addresses.json lookup", function () {
@@ -32,6 +61,35 @@ describe("Dry-run helpers", function () {
     const env = { REGISTRY_ADDRESS: PROXY, RESOLVER_ADDRESS: "0x01", EAS_ADDRESS: "0x02", SCHEMA_UID: "0x03" };
     expect(resolveForkStack(31337n, env, deployments)).to.deep.equal({ proxy: PROXY, resolver: "0x01", eas: "0x02", schemaUID: "0x03" });
     expect(resolveForkStack(137n, { REGISTRY_ADDRESS: PROXY, SCHEMA_UID: "0x03" }, deployments).schemaUID).to.equal("0x03");
+  });
+
+  it("resolveForkStack treats empty-string overrides as unset", function () {
+    const stack = resolveForkStack(137n, { REGISTRY_ADDRESS: PROXY, RESOLVER_ADDRESS: "", EAS_ADDRESS: " ", SCHEMA_UID: "" }, deployments);
+    expect(stack).to.deep.equal({ proxy: PROXY, resolver: deployments.polygon.resolver, eas: deployments.polygon.eas, schemaUID: deployments.polygon.schemaUID });
+    expect(() => resolveForkStack(137n, { REGISTRY_ADDRESS: "" }, deployments)).to.throw(/REGISTRY_ADDRESS/);
+    expect(() => resolveForkStack(31337n, { REGISTRY_ADDRESS: PROXY, RESOLVER_ADDRESS: "", EAS_ADDRESS: "0x02", SCHEMA_UID: "0x03" }, deployments)).to.throw(/Chain 31337/);
+  });
+
+  it("remoteChainId sends one eth_chainId call and parses the hex result (local mock JSON-RPC server)", async function () {
+    const ok = await mockRpc(200, { jsonrpc: "2.0", id: 1, result: "0x89" });
+    try {
+      expect(await remoteChainId(ok.url)).to.equal(137n);
+      expect(ok.requests).to.deep.equal([{ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }]);
+    } finally {
+      ok.server.close();
+    }
+    const rpcError = await mockRpc(200, { jsonrpc: "2.0", id: 1, error: { code: -32601, message: "method not found" } });
+    try {
+      expect(await rejection(remoteChainId(rpcError.url))).to.match(/method not found/);
+    } finally {
+      rpcError.server.close();
+    }
+    const httpError = await mockRpc(503, {});
+    try {
+      expect(await rejection(remoteChainId(httpError.url))).to.match(/HTTP 503/);
+    } finally {
+      httpError.server.close();
+    }
   });
 
   it("KNOWN_ATTESTATION is parsed with whitespace and its uid compared case-insensitively", function () {

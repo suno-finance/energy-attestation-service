@@ -1,6 +1,5 @@
 // Pure helpers of scripts/upgrade-registry-dry-run.ts, kept separate so they can be unit tested
 // (test/DryRunLib.test.ts). Nothing here signs or sends a transaction.
-import { JsonRpcProvider } from "ethers";
 
 export interface DryRunStack {
   proxy: string;
@@ -23,15 +22,21 @@ export const DEFAULT_MAX_IDS = 200n;
 
 /**
  * Chain id of the forked (remote) chain. The in-process fork reports Hardhat's own chain id (31337),
- * so the real one is read from FORK_URL with a read-only eth_chainId call.
+ * so the real one is read from FORK_URL with a single read-only eth_chainId JSON-RPC call.
  */
-export async function remoteChainId(forkUrl: string): Promise<bigint> {
-  const provider = new JsonRpcProvider(forkUrl);
-  try {
-    return (await provider.getNetwork()).chainId;
-  } finally {
-    provider.destroy();
+export async function remoteChainId(forkUrl: string, timeoutMs = 15_000): Promise<bigint> {
+  const response = await fetch(forkUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new Error(`eth_chainId on FORK_URL failed: HTTP ${response.status}`);
+  const body = (await response.json()) as { result?: unknown; error?: { message?: string } };
+  if (typeof body.result !== "string" || !/^0x[0-9a-fA-F]+$/.test(body.result)) {
+    throw new Error(`eth_chainId on FORK_URL returned no chain id: ${body.error?.message ?? JSON.stringify(body)}`);
   }
+  return BigInt(body.result);
 }
 
 /**
@@ -44,13 +49,15 @@ export function resolveForkStack(
   env: Record<string, string | undefined>,
   deployments: Record<string, Record<string, string>>
 ): DryRunStack {
-  const proxy = env.REGISTRY_ADDRESS;
+  // Empty strings (e.g. RESOLVER_ADDRESS= in a shell or .env file) count as unset.
+  const set = (value: string | undefined) => (value === undefined || value.trim() === "" ? undefined : value.trim());
+  const proxy = set(env.REGISTRY_ADDRESS);
   if (!proxy) throw new Error("Set REGISTRY_ADDRESS (the registry proxy) when FORK_URL is set.");
   const name = NETWORK_BY_CHAIN_ID[chainId.toString()];
   const known = name ? deployments[name] ?? {} : {};
-  const resolver = env.RESOLVER_ADDRESS ?? known.resolver;
-  const eas = env.EAS_ADDRESS ?? known.eas;
-  const schemaUID = env.SCHEMA_UID ?? known.schemaUID;
+  const resolver = set(env.RESOLVER_ADDRESS) ?? known.resolver;
+  const eas = set(env.EAS_ADDRESS) ?? known.eas;
+  const schemaUID = set(env.SCHEMA_UID) ?? known.schemaUID;
   if (!resolver || !eas || !schemaUID) {
     throw new Error(`Chain ${chainId} is not in deployment-addresses.json: set RESOLVER_ADDRESS, EAS_ADDRESS and SCHEMA_UID.`);
   }
