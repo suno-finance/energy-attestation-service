@@ -20,7 +20,9 @@
     "export-abi": "hardhat run scripts/export-abi.ts",
     "deploy:registry-v2-impl:amoy": "hardhat run scripts/deploy-registry-v2-impl.ts --network amoy",
     "deploy:registry-v2-impl:celo": "hardhat run scripts/deploy-registry-v2-impl.ts --network celo",
-    "deploy:registry-v2-impl:polygon": "hardhat run scripts/deploy-registry-v2-impl.ts --network polygon"
+    "deploy:registry-v2-impl:polygon": "hardhat run scripts/deploy-registry-v2-impl.ts --network polygon",
+    "registry-v2:snapshot": "MODE=snapshot hardhat run scripts/registry-v2-snapshot.ts",
+    "registry-v2:verify": "MODE=verify hardhat run scripts/registry-v2-snapshot.ts"
   },
   "keywords": [
     "ethereum",

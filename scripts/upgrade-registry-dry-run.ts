@@ -33,7 +33,7 @@
 import hre from "hardhat";
 import { AbiCoder, Wallet, getAddress, id, toBeHex, zeroPadValue, type Contract } from "ethers";
 import { readFileSync } from "node:fs";
-import { maxIdsFromEnv, parseKnownAttestation, remoteChainId, resolveForkStack, sameBytes32, type DryRunStack } from "./dry-run-lib.js";
+import { maxIdsFromEnv, normalizeRuntime, parseKnownAttestation, remoteChainId, resolveForkStack, sameBytes32, type DryRunStack } from "./dry-run-lib.js";
 import type { NetworkConnection } from "hardhat/types/network";
 
 const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
@@ -52,17 +52,6 @@ function encodeReport(projectId: bigint, fromTimestamp: bigint, readings: bigint
 
 function slotToAddress(word: string): string {
   return getAddress("0x" + word.slice(-40));
-}
-
-/** Runtime bytecode with immutable values (UUPS __self) and the CBOR metadata hash zeroed. */
-function normalizeRuntime(code: string, immutableReferences: Record<string, Array<{ start: number; length: number }>>): string {
-  const bytes = Buffer.from(code.slice(2), "hex");
-  for (const refs of Object.values(immutableReferences)) {
-    for (const { start, length } of refs) bytes.fill(0, start, start + length);
-  }
-  const metadataLength = bytes.readUInt16BE(bytes.length - 2);
-  bytes.fill(0, bytes.length - 2 - metadataLength, bytes.length - 2);
-  return "0x" + bytes.toString("hex");
 }
 
 async function viewSnapshot(registry: Contract): Promise<string> {

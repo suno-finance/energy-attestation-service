@@ -90,3 +90,14 @@ export function maxIdsFromEnv(value: string | undefined): bigint {
   if (!/^[1-9][0-9]*$/.test(value)) throw new Error(`MAX_IDS must be a positive integer, got "${value}"`);
   return BigInt(value);
 }
+
+/** Runtime bytecode with immutable values (UUPS __self) and the CBOR metadata hash zeroed. */
+export function normalizeRuntime(code: string, immutableReferences: Record<string, Array<{ start: number; length: number }>>): string {
+  const bytes = Buffer.from(code.slice(2), "hex");
+  for (const refs of Object.values(immutableReferences)) {
+    for (const { start, length } of refs) bytes.fill(0, start, start + length);
+  }
+  const metadataLength = bytes.readUInt16BE(bytes.length - 2);
+  bytes.fill(0, bytes.length - 2 - metadataLength, bytes.length - 2);
+  return "0x" + bytes.toString("hex");
+}
