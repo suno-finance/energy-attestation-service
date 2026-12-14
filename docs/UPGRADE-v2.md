@@ -130,7 +130,7 @@ suspending a suspended watcher reverts with `WatcherIsSuspended`, unsuspending a
 
 - Suspension never deletes or alters history and never touches accumulators.
 - There is **no protocol-wide accumulator on-chain**; protocol-wide figures are computed by indexers. The
-  subgraph is expected to exclude suspended watchers (follow-up work).
+  subgraph excludes suspended watchers from `Protocol` / `EnergyType` totals (README, "Suspension and global totals").
 - While suspended: `recordAttestation` reverts (`WatcherIsSuspended(watcherId)`), `registerProject` reverts,
   `transferProject` from **or** to the watcher reverts (otherwise its totals could be moved into a fresh watcher).
 - While suspended, `recordReplacement` is **allowed**, so the watcher can correct its numbers; the owner
@@ -321,8 +321,9 @@ only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips t
 ## 7. Off-chain consumers
 
 - **Subgraph**: new events `WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`,
-  `EnergyTypeAdminTransferStarted`; `WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred` now fire on accept.
-  The ABI in `subgraph/abis/` is refreshed; handlers are a follow-up.
+  `EnergyTypeAdminTransferStarted` are handled; `WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred` now fire
+  on accept. Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
+  "Suspension and global totals"). The version label stays 0.0.6 (never deployed) and ships with the v2 handlers.
 - **SDK**: the one-step transfer calls now only propose; add the accept calls, the new views, events and errors, and
   drop `EnergyRevoked`.
 - **Resolver**: unchanged. Its runtime bytecode is identical to the deployed one; `IEnergyRegistry.sol` gained

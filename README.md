@@ -396,7 +396,7 @@ The registry owner can `suspendWatcher(watcherId, reason)` and later `unsuspendW
 - **replacements are still allowed**, so the watcher can correct its numbers; the owner unsuspends after verifying. This means a suspended watcher's per-project and per-watcher totals **can still change** (through replacements) while it is suspended; they stay excluded from any global figure an indexer computes;
 - attester management, project metadata, deregistration and ownership transfers stay available.
 
-Because there is no protocol-wide accumulator on-chain, "excluding" a suspended watcher from global figures is the indexers' job (the subgraph is expected to exclude suspended watchers).
+Because there is no protocol-wide accumulator on-chain, "excluding" a suspended watcher from global figures is the indexers' job (the subgraph excludes suspended watchers, see [Suspension and global totals](#subgraph-suspension)).
 
 <a id="trust-model"></a>**10. Trust model (what the registry owner can do)**
 
@@ -1058,12 +1058,14 @@ Rule: **consumed slots + remaining gap must always equal 50.** `test/RegistryUpg
 ─────────────────────────────────────────────────────────────────────────
 Proxy address          unchanged      unchanged           unchanged
 Registry state         unchanged      unchanged           unchanged
-Subgraph reindex       no             no                  no
+Subgraph reindex       no             no                  no (*)
 Watchers re-register   no             no                  no
 Watchers update SDK    no             schemaUID only       no
 EAS schema             unchanged      new schema + UID     unchanged
 Resolver address       unchanged      new address          unchanged
 ```
+
+(*) A registry upgrade needs no reindex by itself. The v2 upgrade ships a new subgraph version (new entities and fields, so a fresh sync from the start block); the data source address is unchanged.
 
 ---
 
@@ -1079,14 +1081,16 @@ The Energy Attestation Service subgraph indexes all `EnergyRegistry` events and 
 | Celo Mainnet | `celo` | `energy-attestation-service-celo` | 63171252 |
 | Polygon Amoy (testnet) | `polygon-amoy` | `energy-attestation-service-amoy` | 35894534 |
 
-> Registry v2 events (`WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`, `EnergyTypeAdminTransferStarted`) are in the subgraph ABI but not handled yet; until then `Protocol` totals include suspended watchers and ownership transfers are logged only when accepted (`WatcherOwnershipTransferred`).
+> The subgraph handles every registry v2 event (`WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`, `EnergyTypeAdminTransferStarted`) and no longer references `EnergyRevoked`. Version label `0.0.6` was never deployed; it ships together with this support, so the label is unchanged. See [Suspension and global totals](#subgraph-suspension).
 
 ### Entities
 
 | Entity | Description |
 |---|---|
-| `Protocol` | Global counters — total watchers, projects, attestations, and energy |
-| `Watcher` | Registered watcher with owner, project count, and energy totals |
+| `Protocol` | Global counters — total watchers, projects, attestations, and energy (suspended watchers excluded from the attestation and energy totals); `pendingEnergyTypeAdmin` (null when no proposal is open) |
+| `Watcher` | Registered watcher with owner, project count, attestation count, and energy totals; `pendingOwner` (null when no proposal is open); `suspended`, `suspendedReason`, `suspendedAt`, `activeSuspension`, `suspensions`; `energyTypeIds` and `generatedByType` (bookkeeping for the suspension rule) |
+| `WatcherSuspension` | One suspension episode: `reason`, `suspendedAt`, `suspendedAtBlock`, `suspendedTxHash`, and `unsuspendedAt` / `unsuspendedAtBlock` / `unsuspendedTxHash` (null while active). `id` = `txHash-logIndex` of `WatcherSuspended` |
+| `WatcherEnergyTypeTotal` | Generated Wh of one watcher in one energy type (`id` = `watcherId-energyTypeId`); always current, also while the watcher is suspended |
 | `Project` | Energy project with type, accumulated Wh, and attestation count |
 | `EnergyAttestation` | Individual attestation with readings array, timestamps, and attester |
 | `DailyEnergySnapshot` | Per-project daily aggregates for time-series charts |
@@ -1095,13 +1099,35 @@ The Energy Attestation Service subgraph indexes all `EnergyRegistry` events and 
 | `WatcherAttester` | Watcher-wide attester whitelist entries |
 | `WatcherOwnershipTransfer` | Historical ownership transfer log |
 
+<a id="subgraph-suspension"></a>
+### Suspension and global totals
+
+The registry has no protocol-wide accumulator, so the subgraph's `Protocol` and `EnergyType` totals are computed by the subgraph alone, and they **exclude suspended watchers** (registry v2 `suspendWatcher`). Exact rules:
+
+- **What is excluded.** `Protocol.totalGeneratedWh`, `Protocol.totalConsumedWh`, `Protocol.totalAttestations` and `EnergyType.totalGeneratedWh` count only watchers with `suspended == false`. `Protocol.totalWatchers` and `Protocol.totalProjects` count registrations and are not affected.
+- **Never deleted.** Every per-watcher, per-project, per-attestation and daily-snapshot figure of a suspended watcher stays visible and keeps its exact value. `Watcher.suspended`, `suspendedReason` and `suspendedAt` describe the current suspension; `Watcher.suspensions` lists all of them (`WatcherSuspension`).
+- **`WatcherSuspended`.** Subtracts the watcher's current contribution from the globals: its `totalConsumedWh`, its `attestationCount`, and for each energy type in `Watcher.energyTypeIds` the matching `WatcherEnergyTypeTotal.totalGeneratedWh` (from both `Protocol.totalGeneratedWh` and that `EnergyType.totalGeneratedWh`).
+- **While suspended.** `EnergyReplaced` (the registry allows it) changes the watcher, project, per-type and daily-snapshot figures as usual but does **not** touch `Protocol` or `EnergyType`. `EnergyAttested`, `ProjectTransferred` involving the watcher and `ProjectRegistered` are rejected by the registry; if the index ever sees one for a suspended watcher the globals still ignore that watcher.
+- **`WatcherUnsuspended`.** Adds the watcher's contribution back, using its figures at that moment (so replacements made while suspended are included).
+- **Ordering.** Events are applied in log order, so suspend / replace / unsuspend in one block or transaction give the same result as in separate blocks. A repeated `WatcherSuspended` (or `WatcherUnsuspended`) for an already suspended (or active) watcher is ignored with a warning.
+- **No negative totals.** Global totals are floored at zero (a warning is logged); this can only trigger if the index is inconsistent.
+- **`Watcher.attestationCount`** is the sum of `attestationCount` of the watcher's projects (replacements do not count); it moves with a project on `transferProject`.
+
+### Ownership proposals (registry v2)
+
+`transferWatcherOwnership` and `transferEnergyTypeAdmin` only propose. `WatcherOwnershipTransferStarted` sets `Watcher.pendingOwner`; `EnergyTypeAdminTransferStarted` sets `Protocol.pendingEnergyTypeAdmin`. A newer proposal overwrites the previous one, exactly as on-chain. `Watcher.owner` / `Protocol.energyTypeAdmin` change, and the pending field is cleared (null), only on the accept events (`WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred`); the `WatcherOwnershipTransfer` history records accepted transfers only.
+
+### Timestamps and robustness
+
+The registry accepts any `uint64` period. The daily snapshots only cover periods whose `fromTimestamp` and `toTimestamp` are both at most 253402300799 (9999-12-31T23:59:59Z); a period outside that range, or a uniform-fallback period longer than 3660 days, gets no daily snapshot (a warning is logged, on apply and on undo alike) but all totals still follow the events. Indexing never aborts on such values.
+
 ### Daily snapshots and replacements
 
 `DailyEnergySnapshot` buckets are **UTC days** (`id = <projectId>-<YYYY-MM-DD>` in UTC, `timestamp` = 00:00 UTC of that day).
 
 - **Readings.** Reading `i` of an attestation covers `[from + i·interval, from + (i+1)·interval)` with `interval = (toTimestamp − fromTimestamp) / readings.length`. Its whole value goes to the UTC day in which that interval **starts**; a reading is never split across days. A project in UTC−5 that reports daily readings from 05:00 UTC therefore gets one snapshot per local calendar day; with hourly readings, the local hours 19:00–23:59 (00:00–04:59 UTC) land on the next UTC date.
 - **Fallback.** If an attestation has no readings, or its readings do not sum to `energyWh` or do not fit the period, `energyWh` is spread over `[fromTimestamp, toTimestamp)` in proportion to the seconds in each UTC day. `toTimestamp` is exclusive, so a period ending at 00:00 UTC does not touch the next day. The shares always add up to `energyWh` exactly. The resolver always sends one reading per interval, so this path only guards against inconsistent data.
-- **Replacements.** `EnergyReplaced` carries the new readings. The subgraph subtracts the replaced attestation's own stored distribution (same period, `energyWh` and readings it was applied with), stores the new readings on the replacement attestation and applies them. Chains of replacements (A → B → C) stay exact. Project, watcher, energy type and protocol totals move by `newEnergyWh − oldEnergyWh`, as the registry accumulators do. Replacements do not count as new attestations.
+- **Replacements.** `EnergyReplaced` carries the new readings. The subgraph subtracts the replaced attestation's own stored distribution (same period, `energyWh` and readings it was applied with), stores the new readings on the replacement attestation and applies them. Chains of replacements (A → B → C) stay exact. Project, watcher, energy type and protocol totals move by `newEnergyWh − oldEnergyWh`, as the registry accumulators do (since v2 the event's `oldEnergyWh` is the value the registry actually subtracted: the stored energy of a v2 unit, or the caller's argument for a legacy unit; the subgraph always uses the event's value for totals and the indexed attestation's own values for the daily undo; for a legacy unit these two can differ, and then the daily snapshots no longer sum to the project total, with a warning logged). Energy type and protocol totals skip a suspended watcher (see above). Replacements do not count as new attestations.
 - **Invariants.** For every project: sum of daily snapshots = sum of the readings of its active (not replaced) attestations = sum of their `energyWh` = `Project.totalGeneratedWh` (or `totalConsumedWh`). `DailyEnergySnapshot.attestationCount` is the number of active attestations touching that day.
 
 ### Example queries
