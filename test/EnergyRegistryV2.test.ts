@@ -236,9 +236,9 @@ describe("EnergyRegistry v2", function () {
       await expect(r.recordAttestation(a, 3, 1000, 1060, 7n, f.attester.address, "", []))
         .to.be.revertedWithCustomError(f.registry, "AttestationRecordExists")
         .withArgs(a);
-      // Replacement onto itself, and onto another existing UID
+      // Replacement onto itself (pure check, before any storage read), and onto another existing UID
       await expect(r.recordReplacement(a, a, 1, 1000, 1060, 5n, 9n, f.attester.address, "", []))
-        .to.be.revertedWithCustomError(f.registry, "AttestationRecordExists")
+        .to.be.revertedWithCustomError(f.registry, "ReplacementUidEqualsOld")
         .withArgs(a);
       await r.recordAttestation(b, 1, 1060, 1120, 7n, f.attester.address, "", []);
       await expect(r.recordReplacement(a, b, 1, 1000, 1060, 5n, 9n, f.attester.address, "", []))
