@@ -293,7 +293,9 @@ export function handleProjectTransferred(event: ProjectTransferred): void {
   let fromWatcher = Watcher.load(fromWatcherId);
   let toWatcher = Watcher.load(toWatcherId);
 
-  if (fromWatcher != null && toWatcher != null) {
+  // A self-transfer is valid on-chain (the registry has no from != to check) and leaves every
+  // figure and count unchanged, so it must not touch them here either.
+  if (fromWatcherId != toWatcherId && fromWatcher != null && toWatcher != null) {
     // Moves the project's figures between the two watchers. The registry forbids transfers from
     // or to a suspended watcher; if the index ever sees one, applyEnergy still keeps the globals
     // consistent (only non-suspended watchers count toward them).
