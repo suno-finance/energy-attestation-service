@@ -376,6 +376,21 @@ describe("Registry upgrade v1 -> v2", function () {
         .to.be.revertedWithCustomError(registry, "AttestationNotFound");
     });
 
+    it("a legacy unit with toTimestamp <= fromTimestamp (accepted by v1 from a direct resolver) cannot be replaced (InvalidPeriod)", async function () {
+      const connection = await hre.network.connect();
+      const stack = await deployStack(connection, "EnergyRegistryV1");
+      const { registry, attester, watcherOwner, signers } = stack;
+      await registry.connect(watcherOwner).registerWatcher("W");
+      await registry.connect(watcherOwner).registerProject(1, "P", 1);
+      await registry.authorizeResolver(signers[9].address);
+      const bad = keccakId("inverted");
+      await registry.connect(signers[9]).recordAttestation(bad, 1, 100, 50, 5n, attester.address, "", []);
+      await upgradeToV2(connection, stack);
+      await expect(registry.connect(signers[9]).recordReplacement(bad, keccakId("fix"), 1, 100, 50, 5n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "InvalidPeriod")
+        .withArgs(100, 50);
+    });
+
     it("v1 state written with one-step transfers is honored; v2 functions work on upgraded state", async function () {
       const { networkHelpers } = await hre.network.connect();
       const l = await networkHelpers.loadFixture(legacyFixture);

@@ -181,6 +181,94 @@ describe("EnergyRegistry v2", function () {
     });
   });
 
+  // ─── Record write guards (period, zero UID, UID reuse) ───
+
+  describe("Record write guards", function () {
+    it("recordAttestation rejects toTimestamp <= fromTimestamp (InvalidPeriod) and leaves state untouched", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      for (const to of [1000, 999, 0]) {
+        await expect(r.recordAttestation(keccakId(`p${to}`), 1, 1000, to, 5n, f.attester.address, "", []))
+          .to.be.revertedWithCustomError(f.registry, "InvalidPeriod")
+          .withArgs(1000, to);
+      }
+      expect(await f.registry.getAttestedPeriodStartUID(1, 1000)).to.equal(ZeroHash);
+      expect(await f.registry.getProjectLastTimestamp(1)).to.equal(0n);
+      expect(await f.registry.getTotalGeneratedEnergy(1)).to.equal(0n);
+      // From 0 is accepted as long as the end is later
+      await r.recordAttestation(keccakId("z"), 1, 0, 60, 5n, f.attester.address, "", []);
+      expect(await f.registry.getAttestationRecord(keccakId("z"))).to.deep.equal([60n, 5n]);
+    });
+
+    it("recordReplacement with toTimestamp <= fromTimestamp cannot locate a version 2 unit (AttestationNotFound)", async function () {
+      // A version 2 unit always has to > from; the legacy-unit case (InvalidPeriod) is in RegistryUpgrade.test.ts.
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      await r.recordAttestation(keccakId("A"), 1, 1000, 1060, 5n, f.attester.address, "", []);
+      await expect(r.recordReplacement(keccakId("A"), keccakId("B"), 1, 1000, 1000, 5n, 1n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "AttestationNotFound");
+    });
+
+    it("rejects the zero UID as a new record (ZeroAttestationUid)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      await expect(r.recordAttestation(ZeroHash, 1, 1000, 1060, 5n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "ZeroAttestationUid");
+      await r.recordAttestation(keccakId("A"), 1, 1000, 1060, 5n, f.attester.address, "", []);
+      await expect(r.recordReplacement(keccakId("A"), ZeroHash, 1, 1000, 1060, 5n, 1n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "ZeroAttestationUid");
+    });
+
+    it("rejects UID reuse in recordAttestation and recordReplacement (AttestationRecordExists)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      const a = keccakId("A");
+      const b = keccakId("B");
+      await r.recordAttestation(a, 1, 1000, 1060, 5n, f.attester.address, "", []);
+      // Same UID on the next period of the same project, and on another project
+      await expect(r.recordAttestation(a, 1, 1060, 1120, 7n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "AttestationRecordExists")
+        .withArgs(a);
+      await expect(r.recordAttestation(a, 3, 1000, 1060, 7n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "AttestationRecordExists")
+        .withArgs(a);
+      // Replacement onto itself, and onto another existing UID
+      await expect(r.recordReplacement(a, a, 1, 1000, 1060, 5n, 9n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "AttestationRecordExists")
+        .withArgs(a);
+      await r.recordAttestation(b, 1, 1060, 1120, 7n, f.attester.address, "", []);
+      await expect(r.recordReplacement(a, b, 1, 1000, 1060, 5n, 9n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "AttestationRecordExists")
+        .withArgs(b);
+      // Nothing moved
+      expect(await f.registry.getAttestationRecord(a)).to.deep.equal([1060n, 5n]);
+      expect(await f.registry.getAttestationRecord(b)).to.deep.equal([1120n, 7n]);
+      expect(await f.registry.getReplacementUID(a)).to.equal(ZeroHash);
+      expect(await f.registry.getProjectLastTimestamp(1)).to.equal(1120n);
+      expect(await f.registry.getTotalGeneratedEnergy(1)).to.equal(12n);
+    });
+
+    it("the resolver's legitimate flows are unaffected: multi-period chain plus a replacement chain through EAS", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid: a } = await attest(f, f.attester, 1, 1000, [10n, 20n], { intervalMinutes: 15 });
+      const { uid: n } = await attest(f, f.attester, 1, 2800, [5n], { intervalMinutes: 15 });
+      const { uid: b } = await attest(f, f.attester, 1, 1000, [11n, 21n], { intervalMinutes: 15, refUID: a });
+      const { uid: c } = await attest(f, f.attester, 1, 1000, [12n, 22n], { intervalMinutes: 15, refUID: b });
+      const { uid: n2 } = await attest(f, f.attester, 1, 2800, [6n], { intervalMinutes: 15, refUID: n });
+      await attest(f, f.attester, 1, 3700, [1n], { intervalMinutes: 15 });
+      expect(new Set([a, b, c, n, n2]).size).to.equal(5);
+      expect(await f.registry.getAttestedPeriodUID(1, 1000, 2800)).to.equal(c);
+      expect(await f.registry.getAttestedPeriodUID(1, 2800, 3700)).to.equal(n2);
+      expect(await f.registry.getTotalGeneratedEnergy(1)).to.equal(34n + 6n + 1n);
+      expect(await f.registry.getProjectLastTimestamp(1)).to.equal(4600n);
+    });
+  });
+
   // ─── Registered-project guard ────────────────────────────
 
   describe("Registered-project guard", function () {

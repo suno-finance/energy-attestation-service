@@ -237,6 +237,9 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     error WatcherIsSuspended(uint64 watcherId);
     error WatcherNotSuspended(uint64 watcherId);
     error EnergyValueTooLarge(uint256 energyWh);
+    error InvalidPeriod(uint64 fromTimestamp, uint64 toTimestamp);
+    error ZeroAttestationUid();
+    error AttestationRecordExists(bytes32 uid);
 
     // ──────────────────────────────────────────────
     //  Modifiers
@@ -307,9 +310,22 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         if (_suspendedWatchers[watcherId]) revert WatcherIsSuspended(watcherId);
     }
 
-    /// @dev Writes the record of a newly recorded attestation (always a fresh, all-zero slot).
-    function _storeRecord(bytes32 uid, uint64 toTimestamp, uint256 energyWh) private {
+    /// @dev Writes the record of a newly recorded attestation. Reverts, in this order:
+    ///      InvalidPeriod if toTimestamp <= fromTimestamp (a record with toTimestamp == 0 would be
+    ///      invisible: presence is marked by a non-zero toTimestamp);
+    ///      EnergyValueTooLarge if energyWh > type(uint192).max;
+    ///      ZeroAttestationUid if uid == bytes32(0) (the zero UID marks a free period start);
+    ///      AttestationRecordExists if uid already has a record (UID reuse by a non-standard resolver).
+    ///      Only version 2 records are checked: a version 1 UID has no record, so its reuse is not
+    ///      detected here. EAS UIDs are unique, so the standard resolver never reuses one.
+    ///      The existence check reads the slot that is written next, so it costs almost nothing:
+    ///      the cold-access surcharge moves from the SSTORE to the SLOAD.
+    function _storeRecord(bytes32 uid, uint64 fromTimestamp, uint64 toTimestamp, uint256 energyWh) private {
+        if (toTimestamp <= fromTimestamp) revert InvalidPeriod(fromTimestamp, toTimestamp);
         if (energyWh > type(uint192).max) revert EnergyValueTooLarge(energyWh);
+        if (uid == bytes32(0)) revert ZeroAttestationUid();
+        AttestationRecord storage record = _attestationRecords[uid];
+        if (record.toTimestamp != 0) revert AttestationRecordExists(uid);
         _attestationRecords[uid] = AttestationRecord({ toTimestamp: toTimestamp, energyWh: uint192(energyWh) });
     }
 
@@ -692,7 +708,10 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     ///      PeriodAlreadyAttested if the attestation occupying fromTimestamp has the same toTimestamp;
     ///      PeriodStartAlreadyAttested if another attestation (different toTimestamp) occupies fromTimestamp;
     ///      NonSequentialAttestation if the chain is broken (gap or overlap);
-    ///      EnergyValueTooLarge if energyWh > type(uint192).max.
+    ///      InvalidPeriod if toTimestamp <= fromTimestamp;
+    ///      EnergyValueTooLarge if energyWh > type(uint192).max;
+    ///      ZeroAttestationUid if uid is zero;
+    ///      AttestationRecordExists if uid already has a record (UID reuse).
     function recordAttestation(
         bytes32 uid,
         uint64 projectId,
@@ -730,7 +749,7 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         }
 
         _attestedPeriodStarts[projectId][fromTimestamp] = uid;
-        _storeRecord(uid, toTimestamp, energyWh);
+        _storeRecord(uid, fromTimestamp, toTimestamp, energyWh);
         _lastToTimestamp[projectId] = toTimestamp;
 
         if (energyType != 0) {
@@ -783,7 +802,11 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     ///      AttestationAlreadyReplaced if oldUid was already replaced (cannot replace twice);
     ///      ProjectNotRegistered if the project is not registered (or deregistered);
     ///      AttestationNotFound if oldUid is not the current attestation for (projectId, fromTimestamp, toTimestamp);
-    ///      EnergyValueTooLarge if newEnergyWh > type(uint192).max.
+    ///      InvalidPeriod if toTimestamp <= fromTimestamp;
+    ///      EnergyValueTooLarge if newEnergyWh > type(uint192).max;
+    ///      ZeroAttestationUid if newUid is zero;
+    ///      AttestationRecordExists if newUid already has a record (UID reuse, including newUid == oldUid
+    ///      for a version 2 unit).
     ///      Chain tip (_lastToTimestamp) is NOT changed by replacement — it stays at the last attestation's toTimestamp.
     function recordReplacement(
         bytes32 oldUid,
@@ -809,7 +832,7 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         uint256 subtractedWh = _currentUnitEnergy(oldUid, projectId, fromTimestamp, toTimestamp, oldEnergyWh);
 
         _attestedPeriodStarts[projectId][fromTimestamp] = newUid;
-        _storeRecord(newUid, toTimestamp, newEnergyWh);
+        _storeRecord(newUid, fromTimestamp, toTimestamp, newEnergyWh);
 
         // Track replacement for audit trail
         _replacedBy[oldUid] = newUid;

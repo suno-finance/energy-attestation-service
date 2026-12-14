@@ -77,7 +77,8 @@ describe("Gas: registry v1 vs v2 (real EAS)", function () {
       } else {
         // The record SSTORE (22,100) replaces v1's period-map SLOAD + SSTORE (2,100 + 20,000), so the
         // swap is neutral; what remains is the suspension check (one cold SLOAD, 2,100) plus a few
-        // hundred gas of extra code (registered guard, uint192 bound).
+        // hundred gas of extra code (registered guard, uint192 bound, period / zero-UID / UID-reuse
+        // guards; the reuse check reads the slot written next, so its cold surcharge is not paid twice).
         expect(delta, r.scenario).to.be.lessThan(2_100n + 600n);
         expect(delta, r.scenario).to.be.greaterThan(0n);
       }
