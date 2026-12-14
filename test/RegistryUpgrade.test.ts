@@ -19,6 +19,42 @@ const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a92
 const UPGRADE_OPTS = { kind: "uups" as const, unsafeAllow: ["constructor" as const] };
 
 const ADDRS_TO_PROBE = 10;
+
+/**
+ * Executable form of the off-chain UID rule documented in docs/UPGRADE-v2.md ("For indexers") and the README:
+ * every UID may be introduced exactly once, either as `uid` of an EnergyAttested or as `newUid` of an
+ * EnergyReplaced; a UID that appears again as `uid` or `newUid` after it was already seen in any role (uid,
+ * oldUid, newUid) is a violation; `oldUid` must be a previously introduced UID not already used as `oldUid`.
+ * Replays every EnergyAttested / EnergyReplaced log of the registry proxy in order; returns the violations.
+ */
+async function uidRuleViolations(registry: Stack["registry"]): Promise<string[]> {
+  const attested = await registry.queryFilter(registry.filters.EnergyAttested(), 0);
+  const replaced = await registry.queryFilter(registry.filters.EnergyReplaced(), 0);
+  const logs = [...attested, ...replaced].sort((a, b) => a.blockNumber - b.blockNumber || a.index - b.index);
+  const seen = new Set<string>();
+  const introduced = new Set<string>();
+  const usedAsOld = new Set<string>();
+  const violations: string[] = [];
+  const introduce = (uid: string, role: string) => {
+    if (seen.has(uid)) violations.push(`${role} ${uid} was already seen`);
+    seen.add(uid);
+    introduced.add(uid);
+  };
+  for (const log of logs) {
+    const parsed = registry.interface.parseLog(log)!;
+    if (parsed.name === "EnergyAttested") {
+      introduce(parsed.args.uid as string, "uid");
+    } else {
+      const oldUid = parsed.args.oldUid as string;
+      if (!introduced.has(oldUid)) violations.push(`oldUid ${oldUid} was never introduced`);
+      if (usedAsOld.has(oldUid)) violations.push(`oldUid ${oldUid} was already used as oldUid`);
+      usedAsOld.add(oldUid);
+      seen.add(oldUid);
+      introduce(parsed.args.newUid as string, "newUid");
+    }
+  }
+  return violations;
+}
 const ENERGY_TYPES_TO_PROBE = 20;
 
 interface Legacy {
@@ -348,6 +384,8 @@ describe("Registry upgrade v1 -> v2", function () {
       await expect(eas.connect(attester).attest(attestRequest(l.stack, 1, 1000, [1n])))
         .to.be.revertedWithCustomError(registry, "PeriodAlreadyAttested")
         .withArgs(1, 1000, 1060);
+      // Legitimate history across v1 and v2: the documented off-chain UID rule flags nothing
+      expect(await uidRuleViolations(registry)).to.deep.equal([]);
     });
 
     it("getAttestedPeriodUID never returns a stale or mismatched legacy UID", async function () {
@@ -412,7 +450,9 @@ describe("Registry upgrade v1 -> v2", function () {
       const { registry, attester } = l.stack;
       const r = registry.connect(l.directResolver);
       // uidA (project 1 [1000,1060)) was replaced by uidB in v1; record uidA again as project 1's next period
+      expect(await uidRuleViolations(registry)).to.deep.equal([]);
       await r.recordAttestation(l.uidA, 1, 1240, 1300, 3n, attester.address, "", []);
+      expect(await uidRuleViolations(registry)).to.deep.equal([`uid ${l.uidA} was already seen`]);
       expect(await registry.getAttestedPeriodUID(1, 1240, 1300)).to.equal(l.uidA); // current UID ...
       expect(await registry.getReplacementUID(l.uidA)).to.equal(l.uidB); // ... is a replaced UID
       expect(await registry.getAttestedPeriodUID(1, 1000, 1060)).to.equal(l.uidB); // old period still resolves to B
@@ -427,7 +467,9 @@ describe("Registry upgrade v1 -> v2", function () {
       const { registry, attester } = l.stack;
       const r = registry.connect(l.directResolver);
       // Replace uidX (project 1 [1180,1240)) with uidA, which was already replaced by uidB in v1
+      expect(await uidRuleViolations(registry)).to.deep.equal([]);
       await r.recordReplacement(l.uidX, l.uidA, 1, 1180, 1240, 999n, 4n, attester.address, "", []);
+      expect(await uidRuleViolations(registry)).to.deep.equal([`newUid ${l.uidA} was already seen`]);
       expect(await registry.getAttestedPeriodUID(1, 1180, 1240)).to.equal(l.uidA); // current UID ...
       expect(await registry.getReplacementUID(l.uidA)).to.equal(l.uidB); // ... is a replaced UID
       expect(await registry.getAttestedPeriodUID(1, 1000, 1060)).to.equal(l.uidB); // old period still resolves to B
@@ -445,7 +487,9 @@ describe("Registry upgrade v1 -> v2", function () {
       // Cycle on uidC (v1, project 1 [1060,1180)): C -> B2 -> C
       const b2 = keccakId("B2");
       await r.recordReplacement(l.uidC, b2, 1, 1060, 1180, 300n, 7n, attester.address, "", []);
+      expect(await uidRuleViolations(registry)).to.deep.equal([]);
       await r.recordReplacement(b2, l.uidC, 1, 1060, 1180, 0n, 9n, attester.address, "", []);
+      expect(await uidRuleViolations(registry)).to.deep.equal([`newUid ${l.uidC} was already seen`]);
       // C is current again although getReplacementUID(C) = B2: the chain loops
       expect(await registry.getAttestedPeriodUID(1, 1060, 1180)).to.equal(l.uidC);
       expect(await registry.getReplacementUID(l.uidC)).to.equal(b2);
@@ -468,12 +512,33 @@ describe("Registry upgrade v1 -> v2", function () {
           .to.be.revertedWithCustomError(registry, "PeriodStartAlreadyAttested");
       };
       // (a) v1 uidD (project 2 [5000,5060)) recorded again as the next attestation of project 2
+      expect(await uidRuleViolations(registry)).to.deep.equal([]);
       await r.recordAttestation(l.uidD, 2, 5060, 5120, 1n, attester.address, "", []);
+      expect(await uidRuleViolations(registry)).to.deep.equal([`uid ${l.uidD} was already seen`]);
       await orphaned(l.uidD, 2, 5000, 5060);
       // (b) v1 uidC (project 1 [1060,1180)) used as newUid in a replacement of a DIFFERENT period (uidX's)
       await r.recordReplacement(l.uidX, l.uidC, 1, 1180, 1240, 999n, 4n, attester.address, "", []);
+      expect(await uidRuleViolations(registry)).to.deep.equal([`uid ${l.uidD} was already seen`, `newUid ${l.uidC} was already seen`]);
       expect(await registry.getAttestedPeriodUID(1, 1180, 1240)).to.equal(l.uidC);
       await orphaned(l.uidC, 1, 1060, 1180);
+    });
+
+    it("documented limit: a current v1 replacement UID (only ever a newUid) reused as a new attestation orphans its v1 period", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const l = await networkHelpers.loadFixture(legacyFixture);
+      const { registry, attester } = l.stack;
+      const r = registry.connect(l.directResolver);
+      // uidB replaced uidA in v1 (project 1 [1000,1060)); it appeared only as newUid of an EnergyReplaced.
+      // Its first EnergyAttested below is therefore not a "second EnergyAttested", but the rule still flags it.
+      expect(await uidRuleViolations(registry)).to.deep.equal([]);
+      await r.recordAttestation(l.uidB, 1, 1240, 1300, 3n, attester.address, "", []);
+      expect(await uidRuleViolations(registry)).to.deep.equal([`uid ${l.uidB} was already seen`]);
+      expect(await registry.getAttestedPeriodUID(1, 1240, 1300)).to.equal(l.uidB);
+      expect(await registry.getAttestedPeriodUID(1, 1000, 1060)).to.equal(ZeroHash); // v1 period orphaned
+      expect(await registry.getAttestedPeriodStartUID(1, 1000)).to.equal(l.uidB); // start stays occupied
+      await expect(r.recordReplacement(l.uidB, keccakId("fix"), 1, 1000, 1060, 600n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "AttestationNotFound")
+        .withArgs(l.uidB);
     });
 
     it("a legacy unit with toTimestamp <= fromTimestamp (accepted by v1 from a direct resolver) cannot be replaced (InvalidPeriod)", async function () {
