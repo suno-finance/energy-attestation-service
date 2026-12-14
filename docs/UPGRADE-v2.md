@@ -67,13 +67,7 @@ Known cases (examples, **not an exhaustive list**; each is pinned by a test in `
   UID is A, a replaced UID (`getReplacementUID(A)` = B), and it can no longer be corrected
   (`AttestationAlreadyReplaced(A)`); A's original period still resolves to B.
 
-**For indexers:** these properties hold only while no directly authorized resolver has written a UID that already
-appeared in an earlier `EnergyAttested` or `EnergyReplaced` event (v1 or v2). The guarantee depends on the
-registry's write history, not on the individual attestation: an attestation recorded through the deployed
-resolver can still be orphaned by a later write of another resolver, and a reused v1 UID does get a v2 record.
-Violations are detectable off-chain: track every UID seen in `EnergyAttested` (`uid`) and `EnergyReplaced`
-(`oldUid`, `newUid`); a UID that appears in a second `EnergyAttested`, or as `newUid` after it was already seen,
-is a violation. A consumer that follows replacement chains must stop at a UID it has already seen.
+**For indexers:** these properties hold only while no directly authorized resolver has written a UID that already appeared in an earlier `EnergyAttested` or `EnergyReplaced` event (v1 or v2). The guarantee depends on the registry's write history, not on the individual attestation: an attestation recorded through the deployed resolver can still be orphaned by a later write of another resolver, and a reused v1 UID does get a v2 record. Violations are detectable off-chain by tracking every UID seen in `EnergyAttested` (`uid`) and `EnergyReplaced` (`oldUid`, `newUid`) with this exact rule: every UID may be introduced exactly once, either as `uid` of an `EnergyAttested` or as `newUid` of an `EnergyReplaced`; a UID that appears again as `uid` or `newUid` after it was already seen in any role (`uid`, `oldUid`, `newUid`) is a violation; and `oldUid` must be a previously introduced UID that has not already been used as `oldUid`. This rule flags every known case above (`test/RegistryUpgrade.test.ts` replays the emitted events of each pinned case through it, and checks that a legitimate history across v1 and v2 is not flagged). A consumer that follows replacement chains must stop at a UID it has already seen.
 
 **Why there is no guard.** No single storage read detects a v1 UID in general: the v1 map is keyed by period
 `(projectId, from, to)`, not by UID, so catching every reuse would need a UID-keyed index of all v1 attestations,
@@ -190,8 +184,8 @@ End to end through the real EAS contracts (`EAS.attest` → resolver → registr
 | Replacement | 31 | 1,325,435 | 1,345,646 | +20,211 |
 
 The deltas are stable between runs, and `test/Gas.test.ts` bounds them. The 1 gas difference between the
-1-reading and the 31-reading replacement rows comes from calldata (the `refUID` and readings change the count of
-non-zero bytes). Absolute numbers can shift with calldata or the environment (EAS version, hardfork, compiler
+1-reading and the 31-reading replacement deltas comes from execution, not calldata (within a row, v1 and v2 submit
+byte-identical calldata), e.g. memory expansion rounding that depends on the readings length. Absolute numbers can shift with calldata or the environment (EAS version, hardfork, compiler
 settings); compare deltas, not absolutes.
 
 Where the net deltas come from:
