@@ -29,7 +29,12 @@ export async function remoteChainId(forkUrl: string, timeoutMs = 15_000): Promis
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+    // Never follow a redirect: the chain id must come from FORK_URL itself.
+    redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),
+  }).catch((error: unknown) => {
+    const cause = (error as { cause?: { message?: string } }).cause?.message;
+    throw new Error(`eth_chainId on FORK_URL failed: ${(error as Error).message}${cause ? ` (${cause})` : ""}`);
   });
   if (!response.ok) throw new Error(`eth_chainId on FORK_URL failed: HTTP ${response.status}`);
   const body = (await response.json()) as { result?: unknown; error?: { message?: string } };

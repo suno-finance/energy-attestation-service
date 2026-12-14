@@ -27,14 +27,14 @@ async function rejection(promise: Promise<unknown>): Promise<string> {
 }
 
 /** Tiny local JSON-RPC mock: answers every request with the given status and body; records the requests. */
-async function mockRpc(status: number, body: unknown): Promise<{ url: string; requests: unknown[]; server: Server }> {
+async function mockRpc(status: number, body: unknown, headers: Record<string, string> = {}): Promise<{ url: string; requests: unknown[]; server: Server }> {
   const requests: unknown[] = [];
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
       requests.push(JSON.parse(raw));
-      res.writeHead(status, { "content-type": "application/json" });
+      res.writeHead(status, { "content-type": "application/json", ...headers });
       res.end(JSON.stringify(body));
     });
   });
@@ -83,6 +83,16 @@ describe("Dry-run helpers", function () {
       expect(await rejection(remoteChainId(rpcError.url))).to.match(/method not found/);
     } finally {
       rpcError.server.close();
+    }
+    // A redirect is refused, not followed (the target would answer a valid chain id)
+    const target = await mockRpc(200, { jsonrpc: "2.0", id: 1, result: "0x1" });
+    const redirect = await mockRpc(302, {}, { location: target.url });
+    try {
+      expect(await rejection(remoteChainId(redirect.url))).to.match(/eth_chainId on FORK_URL failed: .*redirect/i);
+      expect(target.requests).to.deep.equal([]);
+    } finally {
+      redirect.server.close();
+      target.server.close();
     }
     const httpError = await mockRpc(503, {});
     try {
