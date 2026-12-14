@@ -971,9 +971,10 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
 
     /// @notice Returns the UID of the current (not replaced) attestation for exactly
     ///         [fromTimestamp, toTimestamp), or bytes32(0) if there is none.
-    ///         Works for attestations recorded by version 1 and version 2, and never returns a replaced UID,
-    ///         except after an owner-authorized direct resolver reused a version 1 UID (a cycle A -> B -> A
-    ///         makes A current again while getReplacementUID(A) = B; see docs/UPGRADE-v2.md "Legacy UIDs").
+    ///         Works for attestations recorded by version 1 and version 2, and never returns a replaced UID
+    ///         as long as UIDs are unique. The registry detects UID reuse only for UIDs with a version 2
+    ///         record; an owner-authorized direct resolver that reuses a version 1 UID can break this
+    ///         (the deployed resolver cannot: EAS UIDs are unique). See docs/UPGRADE-v2.md "Legacy UIDs".
     function getAttestedPeriodUID(
         uint64 projectId,
         uint64 fromTimestamp,
@@ -1010,9 +1011,10 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     ///         then getReplacementUID(A) = B and getReplacementUID(B) = C.
     /// @param uid The attestation UID to check.
     /// @return The UID of the replacement attestation, or bytes32(0) if this attestation has not been replaced
-    ///         (i.e., the current attestation for that period, or an unknown UID). Exception: after an
-    ///         owner-authorized direct resolver reused a version 1 UID in a cycle A -> B -> A, the current
-    ///         attestation A returns B and the chain loops (see docs/UPGRADE-v2.md "Legacy UIDs").
+    ///         (i.e., the current attestation for that period, or an unknown UID), as long as UIDs are
+    ///         unique. The registry detects UID reuse only for UIDs with a version 2 record; an
+    ///         owner-authorized direct resolver that reuses a version 1 UID can break this (e.g. a
+    ///         replacement chain that loops). See docs/UPGRADE-v2.md "Legacy UIDs".
     function getReplacementUID(bytes32 uid) external view returns (bytes32) {
         return _replacedBy[uid];
     }

@@ -392,6 +392,35 @@ describe("Registry upgrade v1 -> v2", function () {
       expect(await registry.getAttestedPeriodUID(1, 1180, 1240)).to.equal(keccakId("fix"));
     });
 
+    it("ReplacementUidEqualsOld wins over AttestationAlreadyReplaced and over the zero-UID checks", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const l = await networkHelpers.loadFixture(legacyFixture);
+      const { registry, attester } = l.stack;
+      const r = registry.connect(l.directResolver);
+      // uidA was replaced by uidB in v1: self-replacement still reports ReplacementUidEqualsOld first
+      await expect(r.recordReplacement(l.uidA, l.uidA, 1, 1000, 1060, 500n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "ReplacementUidEqualsOld")
+        .withArgs(l.uidA);
+      await expect(r.recordReplacement(ZeroHash, ZeroHash, 1, 1000, 1060, 0n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "ReplacementUidEqualsOld")
+        .withArgs(ZeroHash);
+    });
+
+    it("documented limit: reuse of an already-replaced v1 UID for another period makes that period's current UID a replaced UID", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const l = await networkHelpers.loadFixture(legacyFixture);
+      const { registry, attester } = l.stack;
+      const r = registry.connect(l.directResolver);
+      // uidA (project 1 [1000,1060)) was replaced by uidB in v1; record uidA again as project 1's next period
+      await r.recordAttestation(l.uidA, 1, 1240, 1300, 3n, attester.address, "", []);
+      expect(await registry.getAttestedPeriodUID(1, 1240, 1300)).to.equal(l.uidA); // current UID ...
+      expect(await registry.getReplacementUID(l.uidA)).to.equal(l.uidB); // ... is a replaced UID
+      expect(await registry.getAttestedPeriodUID(1, 1000, 1060)).to.equal(l.uidB); // old period still resolves to B
+      await expect(r.recordReplacement(l.uidA, keccakId("fix"), 1, 1240, 1300, 3n, 1n, attester.address, "", []))
+        .to.be.revertedWithCustomError(registry, "AttestationAlreadyReplaced")
+        .withArgs(l.uidA);
+    });
+
     it("documented limit: cycle A(v1) -> B -> A by a direct resolver (not detected)", async function () {
       // Inside the trust model (owner-authorized resolver only); the deployed resolver uses unique EAS UIDs.
       const { networkHelpers } = await hre.network.connect();
