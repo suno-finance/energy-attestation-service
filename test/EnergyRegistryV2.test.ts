@@ -1,0 +1,589 @@
+// Registry v2 features: per-UID record, registered-project guard, two-step ownership,
+// energy type hygiene, watcher suspension, removed EnergyRevoked event.
+import { describe, it } from "mocha";
+import { expect } from "chai";
+import { ZeroAddress, ZeroHash, id as keccakId } from "ethers";
+import hre from "hardhat";
+import type { NetworkConnection } from "hardhat/types/network.js";
+import { attest, attestRequest, deployStack } from "./helpers.js";
+
+const MAX_UINT192 = (1n << 192n) - 1n;
+
+async function v2Fixture(connection: NetworkConnection) {
+  const stack = await deployStack(connection, "EnergyRegistry");
+  const { registry, attester, watcherOwner, signers } = stack;
+  const directResolver = signers[9];
+  const secondOwner = signers[6];
+  await registry.connect(watcherOwner).registerWatcher("Green Energy Co"); // watcher 1
+  await registry.connect(watcherOwner).registerProject(1, "Solar Farm Alpha", 1); // project 1 (generator)
+  await registry.connect(watcherOwner).registerProject(1, "Factory Load", 0); // project 2 (consumer)
+  await registry.connect(watcherOwner).addAttester(1, attester.address);
+  await registry.connect(watcherOwner).addAttester(2, attester.address);
+  await registry.connect(secondOwner).registerWatcher("Wind Co"); // watcher 2
+  await registry.connect(secondOwner).registerProject(2, "Turbine Park", 2); // project 3
+  await registry.connect(secondOwner).addAttester(3, attester.address);
+  await registry.authorizeResolver(directResolver.address);
+  return { ...stack, directResolver, secondOwner };
+}
+
+describe("EnergyRegistry v2", function () {
+  // ─── Per-UID record ──────────────────────────────────────
+
+  describe("Per-attestation record", function () {
+    it("stores (toTimestamp, energyWh) for a new attestation; unknown UIDs read as zero", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid } = await attest(f, f.attester, 1, 1000, [100n, 200n, 300n], { intervalMinutes: 15 });
+      expect(await f.registry.getAttestationRecord(uid)).to.deep.equal([1000n + 3n * 15n * 60n, 600n]);
+      expect(await f.registry.hasAttestationRecord(uid)).to.equal(true);
+      expect(await f.registry.getAttestationRecord(keccakId("unknown"))).to.deep.equal([0n, 0n]);
+      expect(await f.registry.hasAttestationRecord(keccakId("unknown"))).to.equal(false);
+    });
+
+    it("records a zero-energy attestation as present (toTimestamp marks presence)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid } = await attest(f, f.attester, 1, 1000, [0n]);
+      expect(await f.registry.hasAttestationRecord(uid)).to.equal(true);
+      expect(await f.registry.getAttestationRecord(uid)).to.deep.equal([1060n, 0n]);
+    });
+
+    it("accepts energyWh == type(uint192).max and rejects anything larger (EnergyValueTooLarge)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      await expect(r.recordAttestation(keccakId("big"), 1, 1000, 1060, MAX_UINT192 + 1n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "EnergyValueTooLarge")
+        .withArgs(MAX_UINT192 + 1n);
+      await r.recordAttestation(keccakId("max"), 1, 1000, 1060, MAX_UINT192, f.attester.address, "", []);
+      expect(await f.registry.getAttestationRecord(keccakId("max"))).to.deep.equal([1060n, MAX_UINT192]);
+    });
+
+    it("rejects an oversized attestation submitted through EAS", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.eas.connect(f.attester).attest(attestRequest(f, 1, 1000, [MAX_UINT192, 1n])))
+        .to.be.revertedWithCustomError(f.registry, "EnergyValueTooLarge")
+        .withArgs(MAX_UINT192 + 1n);
+    });
+
+    it("rejects an oversized replacement value and leaves state untouched", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid } = await attest(f, f.attester, 1, 1000, [5n]);
+      await expect(
+        f.registry.connect(f.directResolver).recordReplacement(uid, keccakId("n"), 1, 1000, 1060, 5n, MAX_UINT192 + 1n, f.attester.address, "", [])
+      ).to.be.revertedWithCustomError(f.registry, "EnergyValueTooLarge");
+      expect(await f.registry.getReplacementUID(uid)).to.equal(ZeroHash);
+      expect(await f.registry.getTotalGeneratedEnergy(1)).to.equal(5n);
+    });
+
+    it("replacement subtracts the STORED energy, ignores oldEnergyWh, and emits the subtracted value", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      const a = keccakId("A");
+      const b = keccakId("B");
+      await r.recordAttestation(a, 1, 1000, 1060, 500n, f.attester.address, "", [500n]);
+      await expect(r.recordReplacement(a, b, 1, 1000, 1060, 1n, 700n, f.attester.address, "ipfs://x", [700n]))
+        .to.emit(f.registry, "EnergyReplaced")
+        .withArgs(1, a, b, 1000, 1060, 500n, 700n, f.attester.address, "ipfs://x", [700n]);
+      expect(await f.registry.getTotalGeneratedEnergy(1)).to.equal(700n);
+      expect(await f.registry.getTotalGeneratedEnergyByWatcher(1)).to.equal(700n);
+      expect(await f.registry.getAttestationRecord(b)).to.deep.equal([1060n, 700n]);
+      // The replaced UID keeps its record (history) and points to its replacement
+      expect(await f.registry.getAttestationRecord(a)).to.deep.equal([1060n, 500n]);
+      expect(await f.registry.getReplacementUID(a)).to.equal(b);
+    });
+
+    it("replacement through EAS on a consumer project adjusts consumed accumulators only", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid } = await attest(f, f.attester, 2, 1000, [40n, 60n]);
+      const { uid: newUid } = await attest(f, f.attester, 2, 1000, [10n, 15n], { refUID: uid });
+      expect(await f.registry.getTotalConsumedEnergy(2)).to.equal(25n);
+      expect(await f.registry.getTotalConsumedEnergyByWatcher(1)).to.equal(25n);
+      expect(await f.registry.getTotalGeneratedEnergyByWatcher(1)).to.equal(0n);
+      expect(await f.registry.getAttestationRecord(newUid)).to.deep.equal([1120n, 25n]);
+    });
+
+    it("chain A -> B -> C (all v2) keeps totals exact and getAttestedPeriodUID points at the tip", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid: a } = await attest(f, f.attester, 1, 1000, [500n]);
+      await attest(f, f.attester, 1, 1060, [11n]);
+      const { uid: b } = await attest(f, f.attester, 1, 1000, [600n], { refUID: a });
+      const { uid: c } = await attest(f, f.attester, 1, 1000, [700n], { refUID: b });
+      expect(await f.registry.getTotalGeneratedEnergy(1)).to.equal(711n);
+      expect(await f.registry.getAttestedPeriodUID(1, 1000, 1060)).to.equal(c);
+      expect(await f.registry.getAttestedPeriodStartUID(1, 1000)).to.equal(c);
+      expect(await f.registry.getProjectLastTimestamp(1)).to.equal(1120n);
+      for (const stale of [a, b]) {
+        await expect(f.eas.connect(f.attester).attest(attestRequest(f, 1, 1000, [1n], stale)))
+          .to.be.revertedWithCustomError(f.registry, "AttestationAlreadyReplaced")
+          .withArgs(stale);
+      }
+    });
+
+    it("duplicate detection: same period -> PeriodAlreadyAttested, same start/other end -> PeriodStartAlreadyAttested (also after a replacement)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid } = await attest(f, f.attester, 1, 1000, [1n]);
+      await attest(f, f.attester, 1, 1060, [1n]);
+      const check = async () => {
+        await expect(f.eas.connect(f.attester).attest(attestRequest(f, 1, 1000, [9n])))
+          .to.be.revertedWithCustomError(f.registry, "PeriodAlreadyAttested")
+          .withArgs(1, 1000, 1060);
+        await expect(f.eas.connect(f.attester).attest(attestRequest(f, 1, 1000, [9n, 9n])))
+          .to.be.revertedWithCustomError(f.registry, "PeriodStartAlreadyAttested")
+          .withArgs(1, 1000);
+      };
+      await check();
+      await attest(f, f.attester, 1, 1000, [2n], { refUID: uid });
+      await check();
+    });
+
+    it("getAttestedPeriodUID returns zero for a wrong end, a free start or an unknown project", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid } = await attest(f, f.attester, 1, 1000, [1n]);
+      expect(await f.registry.getAttestedPeriodUID(1, 1000, 1060)).to.equal(uid);
+      expect(await f.registry.getAttestedPeriodUID(1, 1000, 1120)).to.equal(ZeroHash);
+      expect(await f.registry.getAttestedPeriodUID(1, 1001, 1060)).to.equal(ZeroHash);
+      expect(await f.registry.getAttestedPeriodUID(99, 1000, 1060)).to.equal(ZeroHash);
+    });
+
+    it("recordReplacement rejects a mismatched period, a non-current UID and the zero UID (AttestationNotFound)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      const a = keccakId("A");
+      await r.recordAttestation(a, 1, 1000, 1060, 5n, f.attester.address, "", []);
+      const call = (old: string, p: number, from: number, to: number) =>
+        r.recordReplacement(old, keccakId("N"), p, from, to, 0n, 1n, f.attester.address, "", []);
+      await expect(call(a, 1, 1000, 1120)).to.be.revertedWithCustomError(f.registry, "AttestationNotFound").withArgs(a);
+      await expect(call(a, 1, 1060, 1120)).to.be.revertedWithCustomError(f.registry, "AttestationNotFound").withArgs(a);
+      await expect(call(a, 3, 1000, 1060)).to.be.revertedWithCustomError(f.registry, "AttestationNotFound").withArgs(a);
+      await expect(call(keccakId("nope"), 1, 1000, 1060)).to.be.revertedWithCustomError(f.registry, "AttestationNotFound");
+      // A zero oldUid on a free period must not "find" the empty slot (v1 accepted this from a resolver)
+      await expect(call(ZeroHash, 1, 5000, 5060)).to.be.revertedWithCustomError(f.registry, "AttestationNotFound").withArgs(ZeroHash);
+    });
+
+    it("getProjectContext returns (registered, watcherId, energyType) for active, deregistered and unknown projects", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      expect(await f.registry.getProjectContext(1)).to.deep.equal([true, 1n, 1n]);
+      expect(await f.registry.getProjectContext(2)).to.deep.equal([true, 1n, 0n]);
+      expect(await f.registry.getProjectContext(3)).to.deep.equal([true, 2n, 2n]);
+      await f.registry.connect(f.watcherOwner).deregisterProject(1);
+      expect(await f.registry.getProjectContext(1)).to.deep.equal([false, 1n, 1n]);
+      expect(await f.registry.getProjectContext(42)).to.deep.equal([false, 0n, 0n]);
+    });
+  });
+
+  // ─── Registered-project guard ────────────────────────────
+
+  describe("Registered-project guard", function () {
+    it("recordAttestation reverts with ProjectNotRegistered for unknown and deregistered projects", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      await expect(r.recordAttestation(keccakId("u"), 42, 1000, 1060, 1n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "ProjectNotRegistered")
+        .withArgs(42);
+      await f.registry.connect(f.watcherOwner).deregisterProject(1);
+      await expect(r.recordAttestation(keccakId("u"), 1, 1000, 1060, 1n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "ProjectNotRegistered")
+        .withArgs(1);
+    });
+
+    it("recordReplacement reverts with ProjectNotRegistered for a deregistered project", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      const a = keccakId("A");
+      await r.recordAttestation(a, 1, 1000, 1060, 1n, f.attester.address, "", []);
+      await f.registry.connect(f.watcherOwner).deregisterProject(1);
+      await expect(r.recordReplacement(a, keccakId("B"), 1, 1000, 1060, 1n, 2n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "ProjectNotRegistered")
+        .withArgs(1);
+    });
+
+    it("AttestationAlreadyReplaced still takes precedence over the project guard", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const r = f.registry.connect(f.directResolver);
+      const a = keccakId("A");
+      await r.recordAttestation(a, 1, 1000, 1060, 1n, f.attester.address, "", []);
+      await r.recordReplacement(a, keccakId("B"), 1, 1000, 1060, 1n, 2n, f.attester.address, "", []);
+      await f.registry.connect(f.watcherOwner).deregisterProject(1);
+      await expect(r.recordReplacement(a, keccakId("C"), 1, 1000, 1060, 1n, 2n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "AttestationAlreadyReplaced");
+    });
+  });
+
+  // ─── Two-step ownership ──────────────────────────────────
+
+  describe("Two-step energy type admin transfer", function () {
+    it("propose emits EnergyTypeAdminTransferStarted and sets the pending admin without moving the role", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.registry.transferEnergyTypeAdmin(f.other.address))
+        .to.emit(f.registry, "EnergyTypeAdminTransferStarted")
+        .withArgs(f.owner.address, f.other.address);
+      expect(await f.registry.getPendingEnergyTypeAdmin()).to.equal(f.other.address);
+      expect(await f.registry.getEnergyTypeAdmin()).to.equal(f.owner.address);
+      await expect(f.registry.connect(f.other).registerEnergyType(20, "x")).to.be.revertedWithCustomError(f.registry, "UnauthorizedEnergyTypeAdmin");
+    });
+
+    it("accept by the pending admin moves the role, clears pending and removes the old admin's rights", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.transferEnergyTypeAdmin(f.other.address);
+      await expect(f.registry.connect(f.other).acceptEnergyTypeAdmin())
+        .to.emit(f.registry, "EnergyTypeAdminTransferred")
+        .withArgs(f.owner.address, f.other.address);
+      expect(await f.registry.getEnergyTypeAdmin()).to.equal(f.other.address);
+      expect(await f.registry.getPendingEnergyTypeAdmin()).to.equal(ZeroAddress);
+      await f.registry.connect(f.other).registerEnergyType(20, "x");
+      await expect(f.registry.registerEnergyType(21, "y")).to.be.revertedWithCustomError(f.registry, "UnauthorizedEnergyTypeAdmin");
+      // Pending was cleared: accepting again fails
+      await expect(f.registry.connect(f.other).acceptEnergyTypeAdmin())
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingEnergyTypeAdmin")
+        .withArgs(f.other.address);
+    });
+
+    it("rejects a wrong caller on accept, a zero address proposal and a non-admin proposal", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.registry.connect(f.other).acceptEnergyTypeAdmin())
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingEnergyTypeAdmin")
+        .withArgs(f.other.address);
+      await expect(f.registry.transferEnergyTypeAdmin(ZeroAddress)).to.be.revertedWithCustomError(f.registry, "ZeroAddress");
+      await expect(f.registry.connect(f.other).transferEnergyTypeAdmin(f.other.address))
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedEnergyTypeAdmin")
+        .withArgs(f.other.address);
+      await f.registry.transferEnergyTypeAdmin(f.other.address);
+      await expect(f.registry.connect(f.attester).acceptEnergyTypeAdmin())
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingEnergyTypeAdmin")
+        .withArgs(f.attester.address);
+    });
+
+    it("a new proposal overwrites the pending one", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.transferEnergyTypeAdmin(f.other.address);
+      await f.registry.transferEnergyTypeAdmin(f.attester.address);
+      expect(await f.registry.getPendingEnergyTypeAdmin()).to.equal(f.attester.address);
+      await expect(f.registry.connect(f.other).acceptEnergyTypeAdmin()).to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingEnergyTypeAdmin");
+      await f.registry.connect(f.attester).acceptEnergyTypeAdmin();
+      expect(await f.registry.getEnergyTypeAdmin()).to.equal(f.attester.address);
+    });
+  });
+
+  describe("Two-step watcher ownership transfer", function () {
+    it("propose emits WatcherOwnershipTransferStarted; owner unchanged until accept", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.registry.connect(f.watcherOwner).transferWatcherOwnership(1, f.other.address))
+        .to.emit(f.registry, "WatcherOwnershipTransferStarted")
+        .withArgs(1, f.watcherOwner.address, f.other.address);
+      expect(await f.registry.getPendingWatcherOwner(1)).to.equal(f.other.address);
+      expect((await f.registry.getWatcher(1)).owner).to.equal(f.watcherOwner.address);
+      await expect(f.registry.connect(f.other).registerProject(1, "x", 1)).to.be.revertedWithCustomError(f.registry, "UnauthorizedWatcherOwner");
+    });
+
+    it("accept moves ownership, clears pending and removes the previous owner's rights", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.connect(f.watcherOwner).transferWatcherOwnership(1, f.other.address);
+      await expect(f.registry.connect(f.other).acceptWatcherOwnership(1))
+        .to.emit(f.registry, "WatcherOwnershipTransferred")
+        .withArgs(1, f.watcherOwner.address, f.other.address);
+      expect((await f.registry.getWatcher(1)).owner).to.equal(f.other.address);
+      expect(await f.registry.getPendingWatcherOwner(1)).to.equal(ZeroAddress);
+      await expect(f.registry.connect(f.watcherOwner).addAttester(1, f.other.address))
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedWatcherOwner")
+        .withArgs(f.watcherOwner.address, 1);
+      await expect(f.registry.connect(f.other).acceptWatcherOwnership(1))
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingWatcherOwner")
+        .withArgs(f.other.address, 1);
+    });
+
+    it("rejects zero address, non-owner proposals, wrong callers and unknown watchers", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.registry.connect(f.watcherOwner).transferWatcherOwnership(1, ZeroAddress)).to.be.revertedWithCustomError(f.registry, "ZeroAddress");
+      await expect(f.registry.connect(f.other).transferWatcherOwnership(1, f.other.address))
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedWatcherOwner")
+        .withArgs(f.other.address, 1);
+      await expect(f.registry.connect(f.other).transferWatcherOwnership(99, f.other.address))
+        .to.be.revertedWithCustomError(f.registry, "WatcherNotRegistered")
+        .withArgs(99);
+      await f.registry.connect(f.watcherOwner).transferWatcherOwnership(1, f.other.address);
+      await expect(f.registry.connect(f.attester).acceptWatcherOwnership(1))
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingWatcherOwner")
+        .withArgs(f.attester.address, 1);
+      await expect(f.registry.connect(f.other).acceptWatcherOwnership(99))
+        .to.be.revertedWithCustomError(f.registry, "WatcherNotRegistered")
+        .withArgs(99);
+      // Pending of watcher 1 cannot be used on watcher 2
+      await expect(f.registry.connect(f.other).acceptWatcherOwnership(2)).to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingWatcherOwner");
+      // With no proposal, nobody can accept (including address(0) semantics)
+      await expect(f.registry.connect(f.other).acceptWatcherOwnership(2))
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingWatcherOwner")
+        .withArgs(f.other.address, 2);
+    });
+
+    it("a new proposal overwrites the pending one", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.connect(f.watcherOwner).transferWatcherOwnership(1, f.other.address);
+      await f.registry.connect(f.watcherOwner).transferWatcherOwnership(1, f.attester.address);
+      expect(await f.registry.getPendingWatcherOwner(1)).to.equal(f.attester.address);
+      await expect(f.registry.connect(f.other).acceptWatcherOwnership(1)).to.be.revertedWithCustomError(f.registry, "UnauthorizedPendingWatcherOwner");
+      await f.registry.connect(f.attester).acceptWatcherOwnership(1);
+      expect((await f.registry.getWatcher(1)).owner).to.equal(f.attester.address);
+    });
+  });
+
+  // ─── Energy type hygiene ─────────────────────────────────
+
+  describe("Energy type hygiene", function () {
+    it("registerEnergyType rejects id 0 with InvalidEnergyType(0)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.registry.registerEnergyType(0, "consumer")).to.be.revertedWithCustomError(f.registry, "InvalidEnergyType").withArgs(0);
+      expect(await f.registry.isEnergyTypeRegistered(0)).to.equal(false);
+    });
+
+    it("registerEnergyType rejects an already registered id (pre-registered or added)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.registry.registerEnergyType(1, "overwrite")).to.be.revertedWithCustomError(f.registry, "EnergyTypeAlreadyRegistered").withArgs(1);
+      expect(await f.registry.getEnergyTypeName(1)).to.equal("solar_pv");
+      await f.registry.registerEnergyType(200, "fusion");
+      await expect(f.registry.registerEnergyType(200, "fusion2")).to.be.revertedWithCustomError(f.registry, "EnergyTypeAlreadyRegistered").withArgs(200);
+    });
+
+    it("a removed id can be registered again (rename path)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.removeEnergyType(13);
+      await expect(f.registry.registerEnergyType(13, "h2_fuel_cell")).to.emit(f.registry, "EnergyTypeRegistered").withArgs(13, "h2_fuel_cell");
+      expect(await f.registry.getEnergyTypeName(13)).to.equal("h2_fuel_cell");
+    });
+
+    it("initialize still pre-registers types 1-13 only", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      for (let t = 0; t <= 15; t++) {
+        expect(await f.registry.isEnergyTypeRegistered(t)).to.equal(t >= 1 && t <= 13);
+      }
+    });
+  });
+
+  // ─── Watcher suspension ──────────────────────────────────
+
+  describe("Watcher suspension", function () {
+    it("only the contract owner can suspend/unsuspend; events and view", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.registry.connect(f.watcherOwner).suspendWatcher(1, "x"))
+        .to.be.revertedWithCustomError(f.registry, "OwnableUnauthorizedAccount")
+        .withArgs(f.watcherOwner.address);
+      await expect(f.registry.suspendWatcher(1, "meter data under review"))
+        .to.emit(f.registry, "WatcherSuspended")
+        .withArgs(1, "meter data under review");
+      expect(await f.registry.isWatcherSuspended(1)).to.equal(true);
+      expect(await f.registry.isWatcherSuspended(2)).to.equal(false);
+      await expect(f.registry.connect(f.watcherOwner).unsuspendWatcher(1))
+        .to.be.revertedWithCustomError(f.registry, "OwnableUnauthorizedAccount");
+      await expect(f.registry.unsuspendWatcher(1)).to.emit(f.registry, "WatcherUnsuspended").withArgs(1);
+      expect(await f.registry.isWatcherSuspended(1)).to.equal(false);
+    });
+
+    it("rejects unknown watchers, double suspension and unsuspending an active watcher", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await expect(f.registry.suspendWatcher(99, "x")).to.be.revertedWithCustomError(f.registry, "WatcherNotRegistered").withArgs(99);
+      await expect(f.registry.unsuspendWatcher(1)).to.be.revertedWithCustomError(f.registry, "WatcherNotSuspended").withArgs(1);
+      await f.registry.suspendWatcher(1, "x");
+      await expect(f.registry.suspendWatcher(1, "again")).to.be.revertedWithCustomError(f.registry, "WatcherIsSuspended").withArgs(1);
+    });
+
+    it("blocks new attestations (through EAS) for every project of the watcher only", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.suspendWatcher(1, "x");
+      for (const p of [1, 2]) {
+        await expect(f.eas.connect(f.attester).attest(attestRequest(f, p, 1000, [1n])))
+          .to.be.revertedWithCustomError(f.registry, "WatcherIsSuspended")
+          .withArgs(1);
+      }
+      await attest(f, f.attester, 3, 1000, [1n]); // watcher 2 unaffected
+    });
+
+    it("never alters history or accumulators; replacements stay allowed and adjust totals", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const { uid } = await attest(f, f.attester, 1, 1000, [500n]);
+      await attest(f, f.attester, 2, 1000, [40n]);
+      const before = [
+        await f.registry.getTotalGeneratedEnergy(1),
+        await f.registry.getTotalConsumedEnergy(2),
+        await f.registry.getTotalGeneratedEnergyByWatcher(1),
+        await f.registry.getTotalConsumedEnergyByWatcher(1),
+        await f.registry.getAttestedPeriodUID(1, 1000, 1060),
+        await f.registry.getAttestationRecord(uid),
+        await f.registry.getProjectLastTimestamp(1),
+      ];
+      await f.registry.suspendWatcher(1, "x");
+      expect([
+        await f.registry.getTotalGeneratedEnergy(1),
+        await f.registry.getTotalConsumedEnergy(2),
+        await f.registry.getTotalGeneratedEnergyByWatcher(1),
+        await f.registry.getTotalConsumedEnergyByWatcher(1),
+        await f.registry.getAttestedPeriodUID(1, 1000, 1060),
+        await f.registry.getAttestationRecord(uid),
+        await f.registry.getProjectLastTimestamp(1),
+      ]).to.deep.equal(before);
+      const { uid: fixed } = await attest(f, f.attester, 1, 1000, [450n], { refUID: uid });
+      expect(await f.registry.getTotalGeneratedEnergy(1)).to.equal(450n);
+      expect(await f.registry.getTotalGeneratedEnergyByWatcher(1)).to.equal(450n);
+      expect(await f.registry.getAttestedPeriodUID(1, 1000, 1060)).to.equal(fixed);
+      // The replaced attestation can be revoked on EAS (resolver rule unchanged)
+      await f.eas.connect(f.attester).revoke({ schema: f.schemaUID, data: { uid, value: 0n } });
+      // After unsuspension the chain continues from the unchanged tip
+      await f.registry.unsuspendWatcher(1);
+      await attest(f, f.attester, 1, 1060, [1n]);
+      expect(await f.registry.getProjectLastTimestamp(1)).to.equal(1120n);
+    });
+
+    it("blocks registerProject under the suspended watcher", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.suspendWatcher(1, "x");
+      await expect(f.registry.connect(f.watcherOwner).registerProject(1, "New", 1))
+        .to.be.revertedWithCustomError(f.registry, "WatcherIsSuspended")
+        .withArgs(1);
+      // Ownership is still checked first for strangers
+      await expect(f.registry.connect(f.other).registerProject(1, "New", 1)).to.be.revertedWithCustomError(f.registry, "UnauthorizedWatcherOwner");
+    });
+
+    it("blocks transferProject out of a suspended watcher (laundering totals into a fresh watcher)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await attest(f, f.attester, 1, 1000, [500n]);
+      // The suspended watcher's owner prepares a fresh watcher to move the project (and its totals) into.
+      await f.registry.connect(f.watcherOwner).registerWatcher("Fresh Co"); // watcher 3
+      await f.registry.suspendWatcher(1, "x");
+      await expect(f.registry.connect(f.watcherOwner).transferProject(1, 3))
+        .to.be.revertedWithCustomError(f.registry, "WatcherIsSuspended")
+        .withArgs(1);
+      expect(await f.registry.getTotalGeneratedEnergyByWatcher(1)).to.equal(500n);
+      expect(await f.registry.getTotalGeneratedEnergyByWatcher(3)).to.equal(0n);
+      expect(await f.registry.getProjectWatcherId(1)).to.equal(1n);
+    });
+
+    it("blocks transferProject into a suspended watcher", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.suspendWatcher(2, "x");
+      await expect(f.registry.connect(f.watcherOwner).transferProject(1, 2))
+        .to.be.revertedWithCustomError(f.registry, "WatcherIsSuspended")
+        .withArgs(2);
+      await f.registry.unsuspendWatcher(2);
+      await f.registry.connect(f.watcherOwner).transferProject(1, 2);
+      expect(await f.registry.getProjectWatcherId(1)).to.equal(2n);
+    });
+
+    it("keeps attester management, metadata, deregistration and ownership transfer available", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.suspendWatcher(1, "x");
+      const w = f.registry.connect(f.watcherOwner);
+      await w.addAttester(1, f.other.address);
+      await w.removeAttester(1, f.other.address);
+      await w.addAttesters(1, [f.other.address]);
+      await w.removeAttesters(1, [f.other.address]);
+      await w.addWatcherAttester(1, f.other.address);
+      await w.removeWatcherAttester(1, f.other.address);
+      await w.setProjectMetadataURI(1, "ipfs://new");
+      await w.deregisterProject(2);
+      await w.transferWatcherOwnership(1, f.other.address);
+      await f.registry.connect(f.other).acceptWatcherOwnership(1);
+      expect((await f.registry.getWatcher(1)).owner).to.equal(f.other.address);
+      // Suspension follows the watcher, not its owner
+      expect(await f.registry.isWatcherSuspended(1)).to.equal(true);
+    });
+
+    it("recordAttestation guard order: ProjectNotRegistered before WatcherIsSuspended", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.connect(f.watcherOwner).deregisterProject(1);
+      await f.registry.suspendWatcher(1, "x");
+      await expect(f.registry.connect(f.directResolver).recordAttestation(keccakId("u"), 1, 1000, 1060, 1n, f.attester.address, "", []))
+        .to.be.revertedWithCustomError(f.registry, "ProjectNotRegistered");
+    });
+  });
+
+  // ─── ABI hygiene ─────────────────────────────────────────
+
+  describe("ABI", function () {
+    it("no longer declares the never-emitted EnergyRevoked event", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      expect(f.registry.interface.getEvent("EnergyRevoked")).to.equal(null);
+      for (const name of [
+        "WatcherSuspended",
+        "WatcherUnsuspended",
+        "WatcherOwnershipTransferStarted",
+        "EnergyTypeAdminTransferStarted",
+      ]) {
+        expect(f.registry.interface.getEvent(name), name).to.not.equal(null);
+      }
+    });
+
+    it("keeps the exact v1 resolver-facing selectors", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      const i = f.registry.interface;
+      expect(i.getFunction("recordAttestation")!.format()).to.equal(
+        "recordAttestation(bytes32,uint64,uint64,uint64,uint256,address,string,uint256[])"
+      );
+      expect(i.getFunction("recordReplacement")!.format()).to.equal(
+        "recordReplacement(bytes32,bytes32,uint64,uint64,uint64,uint256,uint256,address,string,uint256[])"
+      );
+      expect(i.getEvent("EnergyAttested")!.format()).to.equal(
+        "EnergyAttested(uint64,bytes32,uint64,uint64,uint256,address,uint8,string,uint256[])"
+      );
+      expect(i.getEvent("EnergyReplaced")!.format()).to.equal(
+        "EnergyReplaced(uint64,bytes32,bytes32,uint64,uint64,uint256,uint256,address,string,uint256[])"
+      );
+    });
+
+    it("keeps every v1 function and event signature (v1 ABI is a subset of v2 minus EnergyRevoked)", async function () {
+      const { ethers } = await hre.network.connect();
+      const v1 = (await ethers.getContractFactory("EnergyRegistryV1")).interface;
+      const v2 = (await ethers.getContractFactory("EnergyRegistry")).interface;
+      const sigs = (i: typeof v1, kind: "function" | "event" | "error") => {
+        const out: string[] = [];
+        i.forEachFunction((fn) => kind === "function" && out.push(`${fn.format("sighash")}->${fn.outputs.map((o) => o.type).join(",")}`));
+        i.forEachEvent((ev) => kind === "event" && out.push(ev.format("full")));
+        i.forEachError((er) => kind === "error" && out.push(er.format("sighash")));
+        return out;
+      };
+      const v2Functions = sigs(v2, "function");
+      const v2Events = sigs(v2, "event");
+      const v2Errors = sigs(v2, "error");
+      // Functions are compared by selector and output types
+      for (const fn of sigs(v1, "function")) expect(v2Functions, fn).to.include(fn);
+      for (const ev of sigs(v1, "event")) {
+        if (ev.startsWith("event EnergyRevoked(")) continue;
+        expect(v2Events, ev).to.include(ev);
+      }
+      for (const er of sigs(v1, "error")) expect(v2Errors, er).to.include(er);
+    });
+  });
+});
