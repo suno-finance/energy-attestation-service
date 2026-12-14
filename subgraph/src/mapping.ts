@@ -1,5 +1,5 @@
-// v0.0.5
-import { BigInt } from "@graphprotocol/graph-ts";
+// v0.0.6
+import { BigInt, log } from "@graphprotocol/graph-ts";
 import {
   ResolverAuthorized,
   ResolverDeauthorized,
@@ -317,7 +317,7 @@ export function handleEnergyAttested(event: EnergyAttested): void {
   protocol.save();
 
   // Distribute energy across daily snapshots using actual readings when available
-  distributeDailyEnergy(projectId, event.params.fromTimestamp, event.params.toTimestamp, event.params.energyWh, event.params.readings, isGenerator, true, true);
+  distributeDailyEnergy(projectId, event.params.fromTimestamp, event.params.toTimestamp, event.params.energyWh, event.params.readings, isGenerator, true);
 }
 
 export function handleEnergyReplaced(event: EnergyReplaced): void {
@@ -325,15 +325,52 @@ export function handleEnergyReplaced(event: EnergyReplaced): void {
   let newUid = event.params.newUid.toHex();
   let projectId = event.params.projectId.toString();
 
-  // Mark old attestation as replaced and link to new one
+  let project = Project.load(projectId);
   let oldAttestation = EnergyAttestation.load(oldUid);
+
+  // The project's energy type is fixed at registration and is what the contract uses to pick
+  // the accumulator, so it is the source of truth; the old attestation is only a fallback.
+  let energyTypeId: string | null = null;
+  if (project != null) {
+    energyTypeId = project.energyType;
+  } else if (oldAttestation != null) {
+    energyTypeId = oldAttestation.energyType;
+  }
+  let isGenerator = energyTypeId != null;
+
+  // Undo the daily distribution of the replaced attestation with exactly the inputs that were
+  // used to apply it (its stored period, energyWh and readings). The undo mirrors the apply
+  // step, so chains of replacements (A -> B -> C) leave the snapshots exact.
+  if (oldAttestation == null) {
+    log.warning("EnergyReplaced: replaced attestation {} not indexed; daily snapshots not undone", [oldUid]);
+  } else if (oldAttestation.replaced) {
+    log.warning("EnergyReplaced: attestation {} was already replaced; skipping second undo", [oldUid]);
+  } else {
+    if (!oldAttestation.energyWh.equals(event.params.oldEnergyWh)) {
+      log.warning("EnergyReplaced: stored energyWh {} of {} differs from event oldEnergyWh {}", [
+        oldAttestation.energyWh.toString(),
+        oldUid,
+        event.params.oldEnergyWh.toString(),
+      ]);
+    }
+    distributeDailyEnergy(
+      projectId,
+      oldAttestation.fromTimestamp,
+      oldAttestation.toTimestamp,
+      oldAttestation.energyWh,
+      oldAttestation.readings,
+      isGenerator,
+      false
+    );
+  }
+
   if (oldAttestation != null) {
     oldAttestation.replaced = true;
     oldAttestation.replacedBy = newUid;
     oldAttestation.save();
   }
 
-  // Create new attestation entity for the replacement
+  // Create the replacement attestation with the readings emitted by the registry
   let newAttestation = new EnergyAttestation(newUid);
   newAttestation.project = projectId;
   newAttestation.fromTimestamp = event.params.fromTimestamp;
@@ -344,19 +381,30 @@ export function handleEnergyReplaced(event: EnergyReplaced): void {
   newAttestation.replaced = false;
   newAttestation.replacedBy = null;
   newAttestation.replaces = oldUid;
-  newAttestation.readings = [];
-  newAttestation.energyType = oldAttestation != null ? oldAttestation.energyType : null;
+  newAttestation.readings = event.params.newReadings;
+  newAttestation.energyType = energyTypeId;
   newAttestation.blockTimestamp = event.block.timestamp;
   newAttestation.blockNumber = event.block.number;
   newAttestation.txHash = event.transaction.hash;
   newAttestation.save();
 
-  // Adjust accumulators using the delta between old and new energy
-  let delta = event.params.newEnergyWh.minus(event.params.oldEnergyWh);
-  let isGenerator = newAttestation.energyType != null;
+  distributeDailyEnergy(
+    projectId,
+    event.params.fromTimestamp,
+    event.params.toTimestamp,
+    event.params.newEnergyWh,
+    event.params.newReadings,
+    isGenerator,
+    true
+  );
 
-  let project = Project.load(projectId);
-  if (project == null) return;
+  // Accumulators mirror the registry exactly: total - oldEnergyWh + newEnergyWh (event values)
+  let delta = event.params.newEnergyWh.minus(event.params.oldEnergyWh);
+
+  if (project == null) {
+    log.warning("EnergyReplaced: project {} not indexed; accumulators not adjusted", [projectId]);
+    return;
+  }
   if (isGenerator) {
     project.totalGeneratedWh = project.totalGeneratedWh.plus(delta);
   } else {
@@ -374,8 +422,8 @@ export function handleEnergyReplaced(event: EnergyReplaced): void {
     watcher.save();
   }
 
-  if (isGenerator && newAttestation.energyType != null) {
-    let energyType = EnergyType.load(newAttestation.energyType!);
+  if (energyTypeId != null) {
+    let energyType = EnergyType.load(energyTypeId!);
     if (energyType != null) {
       energyType.totalGeneratedWh = energyType.totalGeneratedWh.plus(delta);
       energyType.save();
@@ -389,22 +437,25 @@ export function handleEnergyReplaced(event: EnergyReplaced): void {
     protocol.totalConsumedWh = protocol.totalConsumedWh.plus(delta);
   }
   protocol.save();
-
-  // Undo old energy distribution using stored readings, then apply new one uniformly
-  // (new readings are not emitted in EnergyReplaced — fall back to uniform distribution)
-  if (oldAttestation != null) {
-    distributeDailyEnergy(projectId, oldAttestation.fromTimestamp, oldAttestation.toTimestamp, event.params.oldEnergyWh, oldAttestation.readings, isGenerator, false, false);
-  }
-  distributeDailyEnergy(projectId, event.params.fromTimestamp, event.params.toTimestamp, event.params.newEnergyWh, [], isGenerator, true, false);
 }
 
 // ─── Daily snapshot helper ────────────────────────────
 
-// Distributes energy across daily snapshots.
-// If readings[] is non-empty, uses actual per-interval readings (accurate daily values).
-// If readings[] is empty, falls back to uniform distribution across days.
-// add=true accumulates, add=false subtracts (used when undoing a replaced attestation).
-// incrementCount=true bumps attestationCount once per day (only for new attestations).
+// Daily snapshots are UTC-day buckets (id = projectId-YYYY-MM-DD, UTC).
+//
+// Readings path (the normal case; the resolver always sends readingCount readings):
+//   reading i covers [from + i*interval, from + (i+1)*interval) with
+//   interval = (to - from) / readings.length, and its whole value is attributed to the
+//   UTC day in which that interval STARTS (a reading is never split across days).
+//
+// Uniform fallback (no readings, or readings inconsistent with the period / energyWh):
+//   energyWh is spread over the half-open period [from, to) in proportion to the seconds
+//   that fall in each UTC day. `to` is exclusive, so a period ending exactly at 00:00 UTC
+//   does not touch the next day. Integer shares are cumulative, so they sum to energyWh exactly.
+//
+// add=true accumulates and bumps attestationCount once per touched day; add=false subtracts and
+// decrements it (undo of a replaced attestation, called with the same inputs used to apply it).
+// So attestationCount is the number of active (not replaced) attestations touching that day.
 function distributeDailyEnergy(
   projectId: string,
   fromTimestamp: BigInt,
@@ -412,106 +463,136 @@ function distributeDailyEnergy(
   energyWh: BigInt,
   readings: Array<BigInt>,
   isGenerator: boolean,
-  add: boolean,
-  incrementCount: boolean
+  add: boolean
 ): void {
-  if (readings.length > 0) {
-    // Use actual readings: derive each reading's timestamp and accumulate into its day
-    let numReadings = BigInt.fromI32(readings.length);
-    let interval    = toTimestamp.minus(fromTimestamp).div(numReadings);
-    let countedDays: Array<string> = [];
-
-    for (let i = 0; i < readings.length; i++) {
-      let readingTimestamp = fromTimestamp.plus(BigInt.fromI32(i).times(interval));
-      let date             = timestampToDateString(readingTimestamp);
-      let snapshotId       = projectId + "-" + date;
-      let snapshot         = DailyEnergySnapshot.load(snapshotId);
-
-      if (snapshot == null) {
-        snapshot = new DailyEnergySnapshot(snapshotId);
-        snapshot.project          = projectId;
-        snapshot.date             = date;
-        snapshot.timestamp        = dayStartTimestamp(readingTimestamp);
-        snapshot.generatedWh      = BigInt.fromI32(0);
-        snapshot.consumedWh       = BigInt.fromI32(0);
-        snapshot.attestationCount = 0;
-      }
-
-      let readingValue = readings[i];
-
-      if (add) {
-        if (isGenerator) {
-          snapshot.generatedWh = snapshot.generatedWh.plus(readingValue);
-        } else {
-          snapshot.consumedWh = snapshot.consumedWh.plus(readingValue);
-        }
-        // Increment attestationCount only once per day per attestation
-        if (incrementCount && !countedDays.includes(date)) {
-          snapshot.attestationCount = snapshot.attestationCount + 1;
-          countedDays.push(date);
-        }
-      } else {
-        if (isGenerator) {
-          snapshot.generatedWh = snapshot.generatedWh.minus(readingValue);
-        } else {
-          snapshot.consumedWh = snapshot.consumedWh.minus(readingValue);
-        }
-      }
-
-      snapshot.save();
-    }
-  } else {
-    // Fallback: distribute energyWh uniformly across each day in [fromTimestamp, toTimestamp]
-    let DAY_SECONDS  = BigInt.fromI32(86400);
-    let fromDay      = dayStartTimestamp(fromTimestamp);
-    let toDay        = dayStartTimestamp(toTimestamp);
-    let numDays      = toDay.minus(fromDay).div(DAY_SECONDS).plus(BigInt.fromI32(1));
-    let energyPerDay = energyWh.div(numDays);
-    let remainder    = energyWh.mod(numDays);
-
-    let currentDay = fromDay;
-    let dayIndex   = BigInt.fromI32(0);
-
-    while (!currentDay.gt(toDay)) {
-      let date       = timestampToDateString(currentDay);
-      let snapshotId = projectId + "-" + date;
-      let snapshot   = DailyEnergySnapshot.load(snapshotId);
-
-      if (snapshot == null) {
-        snapshot = new DailyEnergySnapshot(snapshotId);
-        snapshot.project          = projectId;
-        snapshot.date             = date;
-        snapshot.timestamp        = currentDay;
-        snapshot.generatedWh      = BigInt.fromI32(0);
-        snapshot.consumedWh       = BigInt.fromI32(0);
-        snapshot.attestationCount = 0;
-      }
-
-      // Remainder goes to the last day to preserve total energy exactly
-      let isLastDay    = dayIndex.equals(numDays.minus(BigInt.fromI32(1)));
-      let energyForDay = isLastDay ? energyPerDay.plus(remainder) : energyPerDay;
-
-      if (add) {
-        if (isGenerator) {
-          snapshot.generatedWh = snapshot.generatedWh.plus(energyForDay);
-        } else {
-          snapshot.consumedWh = snapshot.consumedWh.plus(energyForDay);
-        }
-        if (incrementCount) {
-          snapshot.attestationCount = snapshot.attestationCount + 1;
-        }
-      } else {
-        if (isGenerator) {
-          snapshot.generatedWh = snapshot.generatedWh.minus(energyForDay);
-        } else {
-          snapshot.consumedWh = snapshot.consumedWh.minus(energyForDay);
-        }
-      }
-
-      snapshot.save();
-
-      currentDay = currentDay.plus(DAY_SECONDS);
-      dayIndex   = dayIndex.plus(BigInt.fromI32(1));
-    }
+  let buckets = computeDailyBuckets(fromTimestamp, toTimestamp, energyWh, readings);
+  for (let i = 0; i < buckets.dates.length; i++) {
+    applyToSnapshot(projectId, buckets.dates[i], buckets.dayStarts[i], buckets.amounts[i], isGenerator, add);
   }
+}
+
+class DailyBuckets {
+  dates: Array<string> = [];
+  dayStarts: Array<BigInt> = [];
+  amounts: Array<BigInt> = [];
+
+  add(timestamp: BigInt, amount: BigInt): void {
+    let date = timestampToDateString(timestamp);
+    let last = this.dates.length - 1;
+    if (last >= 0 && this.dates[last] == date) {
+      this.amounts[last] = this.amounts[last].plus(amount);
+      return;
+    }
+    this.dates.push(date);
+    this.dayStarts.push(dayStartTimestamp(timestamp));
+    this.amounts.push(amount);
+  }
+}
+
+function readingsUsable(fromTimestamp: BigInt, toTimestamp: BigInt, energyWh: BigInt, readings: Array<BigInt>): boolean {
+  if (readings.length == 0) return false;
+  if (!toTimestamp.gt(fromTimestamp)) return false;
+  // Each reading needs an interval of at least one second
+  if (toTimestamp.minus(fromTimestamp).lt(BigInt.fromI32(readings.length))) return false;
+  let sum = BigInt.fromI32(0);
+  for (let i = 0; i < readings.length; i++) {
+    sum = sum.plus(readings[i]);
+  }
+  return sum.equals(energyWh);
+}
+
+function computeDailyBuckets(fromTimestamp: BigInt, toTimestamp: BigInt, energyWh: BigInt, readings: Array<BigInt>): DailyBuckets {
+  let buckets = new DailyBuckets();
+
+  if (readingsUsable(fromTimestamp, toTimestamp, energyWh, readings)) {
+    let interval = toTimestamp.minus(fromTimestamp).div(BigInt.fromI32(readings.length));
+    for (let i = 0; i < readings.length; i++) {
+      buckets.add(fromTimestamp.plus(BigInt.fromI32(i).times(interval)), readings[i]);
+    }
+    return buckets;
+  }
+
+  if (readings.length > 0) {
+    log.warning("Daily snapshots: {} readings inconsistent with period {}-{} / energyWh {}; using uniform fallback", [
+      readings.length.toString(),
+      fromTimestamp.toString(),
+      toTimestamp.toString(),
+      energyWh.toString(),
+    ]);
+  }
+
+  // Degenerate period: everything goes to the start day
+  if (!toTimestamp.gt(fromTimestamp)) {
+    buckets.add(fromTimestamp, energyWh);
+    return buckets;
+  }
+
+  let DAY_SECONDS = BigInt.fromI32(86400);
+  let totalSeconds = toTimestamp.minus(fromTimestamp);
+  let cursor = fromTimestamp;
+  let assigned = BigInt.fromI32(0);
+  while (cursor.lt(toTimestamp)) {
+    let dayEnd = dayStartTimestamp(cursor).plus(DAY_SECONDS);
+    let segmentEnd = dayEnd.lt(toTimestamp) ? dayEnd : toTimestamp;
+    // Cumulative share up to segmentEnd; the last segment always lands on energyWh exactly
+    let cumulative = energyWh.times(segmentEnd.minus(fromTimestamp)).div(totalSeconds);
+    buckets.add(cursor, cumulative.minus(assigned));
+    assigned = cumulative;
+    cursor = segmentEnd;
+  }
+  return buckets;
+}
+
+function applyToSnapshot(
+  projectId: string,
+  date: string,
+  dayStart: BigInt,
+  amount: BigInt,
+  isGenerator: boolean,
+  add: boolean
+): void {
+  let snapshotId = projectId + "-" + date;
+  let snapshot = DailyEnergySnapshot.load(snapshotId);
+
+  if (snapshot == null) {
+    if (!add) {
+      log.warning("Daily snapshots: cannot undo {} Wh from missing snapshot {}", [amount.toString(), snapshotId]);
+      return;
+    }
+    snapshot = new DailyEnergySnapshot(snapshotId);
+    snapshot.project = projectId;
+    snapshot.date = date;
+    snapshot.timestamp = dayStart;
+    snapshot.generatedWh = BigInt.fromI32(0);
+    snapshot.consumedWh = BigInt.fromI32(0);
+    snapshot.attestationCount = 0;
+  }
+
+  let current = isGenerator ? snapshot.generatedWh : snapshot.consumedWh;
+  let next: BigInt;
+  if (add) {
+    next = current.plus(amount);
+    snapshot.attestationCount = snapshot.attestationCount + 1;
+  } else if (current.lt(amount)) {
+    // Never expose a negative daily value; this only happens if the index is inconsistent
+    log.warning("Daily snapshots: undo of {} Wh on {} would go negative (current {}); clamping to 0", [
+      amount.toString(),
+      snapshotId,
+      current.toString(),
+    ]);
+    next = BigInt.fromI32(0);
+  } else {
+    next = current.minus(amount);
+  }
+
+  if (!add && snapshot.attestationCount > 0) {
+    snapshot.attestationCount = snapshot.attestationCount - 1;
+  }
+
+  if (isGenerator) {
+    snapshot.generatedWh = next;
+  } else {
+    snapshot.consumedWh = next;
+  }
+  snapshot.save();
 }
