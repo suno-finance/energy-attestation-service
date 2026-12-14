@@ -62,13 +62,18 @@ Known cases (examples, **not an exhaustive list**; each is pinned by a test in `
   replacement of another period: the v1 period it belonged to no longer resolves (`getAttestedPeriodUID` returns
   `bytes32(0)`) while `getAttestedPeriodStartUID` keeps returning the reused UID (the start stays occupied); that
   period can then neither be replaced (`AttestationNotFound`) nor attested again (`PeriodStartAlreadyAttested`).
-- **Reuse of an already-replaced v1 UID** (A replaced by B in v1) for a different period: the new period's current
+- **Reuse of an already-replaced v1 UID** (A replaced by B in v1) for a different period, as the UID of a new
+  attestation or as `newUid` in a replacement of another period: the new period's current
   UID is A, a replaced UID (`getReplacementUID(A)` = B), and it can no longer be corrected
   (`AttestationAlreadyReplaced(A)`); A's original period still resolves to B.
 
-**For indexers:** treat these properties as guaranteed only for attestations recorded through the deployed
-resolver and for UIDs with a v2 record. A consumer that follows replacement chains must stop at a UID it has
-already seen.
+**For indexers:** these properties hold only while no directly authorized resolver has written a UID that already
+appeared in an earlier `EnergyAttested` or `EnergyReplaced` event (v1 or v2). The guarantee depends on the
+registry's write history, not on the individual attestation: an attestation recorded through the deployed
+resolver can still be orphaned by a later write of another resolver, and a reused v1 UID does get a v2 record.
+Violations are detectable off-chain: track every UID seen in `EnergyAttested` (`uid`) and `EnergyReplaced`
+(`oldUid`, `newUid`); a UID that appears in a second `EnergyAttested`, or as `newUid` after it was already seen,
+is a violation. A consumer that follows replacement chains must stop at a UID it has already seen.
 
 **Why there is no guard.** No single storage read detects a v1 UID in general: the v1 map is keyed by period
 `(projectId, from, to)`, not by UID, so catching every reuse would need a UID-keyed index of all v1 attestations,
@@ -77,6 +82,7 @@ which v1 never wrote and which cannot be built on-chain without a backfill. A co
 would have to run on every attestation and every replacement, for cases the deployed resolver cannot produce. It
 was deliberately **not** added.
 
+<a id="legacy-inverted-periods"></a>
 **Legacy units with an empty or inverted period.** v1 did not check `toTimestamp > fromTimestamp` in the registry.
 The deployed resolver always rejects such periods (`InvalidTimestamps()`: `toTimestamp` is derived as
 `from + readingCount · interval · 60` with both factors non-zero), so none can exist unless a directly authorized
@@ -183,10 +189,10 @@ End to end through the real EAS contracts (`EAS.attest` → resolver → registr
 | New attestation (subsequent) | 31 | 1,201,617 | 1,204,252 | +2,635 |
 | Replacement | 31 | 1,325,435 | 1,345,646 | +20,211 |
 
-Absolute numbers can shift by a few gas between runs or environments: calldata such as the `refUID` of a
-replacement and the timestamps changes the count of non-zero bytes and the EAS cost. The v1-to-v2 deltas are the
-meaningful figures: both sides of a row submit the same readings and periods, the deltas have been stable across
-runs (±1 gas from calldata), and `test/Gas.test.ts` bounds them.
+The deltas are stable between runs, and `test/Gas.test.ts` bounds them. The 1 gas difference between the
+1-reading and the 31-reading replacement rows comes from calldata (the `refUID` and readings change the count of
+non-zero bytes). Absolute numbers can shift with calldata or the environment (EAS version, hardfork, compiler
+settings); compare deltas, not absolutes.
 
 Where the net deltas come from:
 
@@ -230,7 +236,7 @@ The upgrade is a single call on the **proxy** from the registry owner:
    no such unit can exist and the check is done. Otherwise scan the proxy's `EnergyAttested` events (or the
    subgraph's `energyAttestations { id fromTimestamp toTimestamp }`, paginated; The Graph cannot compare two
    fields in a filter, so compare client-side) and list any with `toTimestamp <= fromTimestamp`. Such units cannot
-   be replaced after the upgrade (see [Legacy units with an empty or inverted period](#legacy-uids)); decide what to
+   be replaced after the upgrade (see [Legacy units with an empty or inverted period](#legacy-inverted-periods)); decide what to
    do with them before upgrading.
 1. **Deploy the v2 implementation** from any funded account (the implementation is inert: its constructor
    calls `_disableInitializers()` and anyone deploying it gains no rights). Build from this commit with the

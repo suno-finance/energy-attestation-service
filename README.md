@@ -416,7 +416,7 @@ Watchers are isolated from **each other**, not from the registry owner. Every wr
 - reuse of a current v1 UID for a different period (new attestation or `newUid` of another period's replacement): the old period no longer resolves while `getAttestedPeriodStartUID` keeps returning the reused UID, and it can be neither replaced nor attested again;
 - reuse of an already-replaced v1 UID for a different period: the new period's current UID is a replaced UID.
 
-Indexers should treat these properties as guaranteed only for attestations recorded through the deployed resolver and for UIDs with a v2 record, and stop following a replacement chain at a UID already seen. All of this is inside the trust model and visible in events. Why there is no guard: no single read detects a v1 UID in general (the v1 map is keyed by period, not by UID); a cold read of `_replacedBy[uid]` (2,100 gas) would catch the replaced-UID variants but would have to run on every attestation and replacement, for cases the deployed resolver cannot produce, so it was deliberately not added. Details: [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md#legacy-uids).
+For indexers: these properties hold only while no directly authorized resolver has written a UID that already appeared in an earlier `EnergyAttested` or `EnergyReplaced` event (v1 or v2). The guarantee depends on the write history, not on the individual attestation (an attestation recorded through the deployed resolver can still be orphaned by a later write of another resolver). Violations are detectable off-chain by tracking every UID seen: a UID in a second `EnergyAttested`, or as `newUid` after it was already seen, is a violation; and a consumer must stop following a replacement chain at a UID already seen. All of this is inside the trust model and visible in events. Why there is no guard: no single read detects a v1 UID in general (the v1 map is keyed by period, not by UID); a cold read of `_replacedBy[uid]` (2,100 gas) would catch the replaced-UID variants but would have to run on every attestation and replacement, for cases the deployed resolver cannot produce, so it was deliberately not added. Details: [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md#legacy-uids).
 
 ### Role summary
 
@@ -1516,7 +1516,7 @@ Checks all files in `scripts/` and `test/`. Uses `typescript-eslint` with unused
 npx hardhat test
 ```
 
-267 tests covering:
+268 tests covering:
 
 **Core Attestation & Chain Enforcement:**
 
