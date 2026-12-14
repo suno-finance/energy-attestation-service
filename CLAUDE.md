@@ -32,7 +32,7 @@ An on-chain public good that allows any energy-related project to attest energy 
 ### Core Components
 
 1. **EAS Schema** -- Registered on EAS SchemaRegistry, defines the energy attestation data structure
-2. **EnergyAttestationResolver** -- Custom resolver attached to the schema (immutable once deployed): attester whitelisting checks and data validation; it delegates all state to the registry
+2. **EnergyAttestationResolver** -- Custom resolver attached to the schema (immutable once deployed): attester whitelisting checks and data validation; it delegates all attestation state to the registry and holds only its owner, pending owner and paused flag
 3. **EnergyRegistry** -- UUPS-upgradeable state contract (proxy address is permanent): watchers, projects, attesters, per-UID records, accumulators, all events. Current implementation is v2 (see `docs/UPGRADE-v2.md`)
 4. **Deployment & interaction scripts** -- Hardhat scripts for deploying, registering schemas, and submitting attestations
 
@@ -115,7 +115,7 @@ hardhat.config.ts
 - Inherit and reuse EAS functionality -- don't reinvent what EAS provides
 - Use Wh (watt-hours) as uint256 instead of kWh floats for on-chain precision
 - Attestations are immutable -- corrections are done by replacement (`refUID`), never by direct revocation
-- Keep the resolver focused: attester access control and data validation. All state lives in the registry; everything else stays in EAS
-- The registry owner is fully trusted: through an upgrade or a directly authorized resolver (`authorizeResolver` + direct `recordAttestation`/`recordReplacement` calls) it can change any watcher's data. Watchers are isolated from each other, not from the owner. Never document otherwise
+- Keep the resolver focused: attester access control and data validation. All attestation state (watchers, projects, attesters, records, totals) lives in the registry; the resolver itself holds only its owner, pending owner and paused flag. Everything else stays in EAS
+- The registry owner is fully trusted: through an upgrade or a directly authorized resolver (`authorizeResolver` + direct `recordAttestation`/`recordReplacement` calls) it can change any watcher's data, and `deauthorizeResolver` halts all attestations. Watchers are isolated from each other, not from the owner. Never document otherwise
 - Schema is registered once per network; the schema UID is deterministic
 - Use `multiAttest()` for batch submissions (several consecutive periods in one transaction)

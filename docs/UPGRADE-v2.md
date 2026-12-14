@@ -40,7 +40,32 @@ because a non-zero `toTimestamp` marks presence), a zero new UID (`ZeroAttestati
 period start) and a new UID that already has a record (`AttestationRecordExists(uid)`, UID reuse). The current
 resolver never triggers them (it rejects empty periods itself with `InvalidTimestamps()`, and EAS UIDs are unique);
 they protect the registry from a non-standard or directly authorized resolver. UIDs recorded by v1 have no record,
-so reusing a v1 UID is not detected.
+so reusing a v1 UID is not detected (see [Legacy UIDs](#legacy-uids)).
+
+<a id="legacy-uids"></a>
+**Legacy UIDs and a directly authorized resolver (documented limit).** Only a resolver the registry owner
+authorizes directly can hit this; the deployed resolver passes EAS UIDs, which are unique, so it never reuses a UID.
+Because v1 UIDs have no record, such a resolver could:
+
+- replace a v1 unit with itself (`newUid == oldUid`): the UID gets a record and is marked as replaced by itself,
+  so its period can no longer be corrected (`AttestationAlreadyReplaced`);
+- build a cycle A→B→A (A a v1 UID): `getReplacementUID` then loops (A→B, B→A) and the period can no longer be
+  corrected; an indexer that follows replacement chains must stop at a UID it has already seen;
+- record a v1 UID again as a new attestation of another period: the UID gets a record for the new period, so the
+  v1 period it belonged to no longer resolves (`getAttestedPeriodUID` returns `bytes32(0)` for it) and can no longer
+  be replaced (`AttestationNotFound`).
+
+This is inside the trust model (only the owner can authorize such a resolver; every write emits an event) and is
+pinned by tests in `test/RegistryUpgrade.test.ts`. The registry does **not** guard against it on purpose: telling a
+v1 UID apart needs a lookup that v2 does not have (the legacy map is keyed by period, not by UID), i.e. an extra
+reverse index or an extra cold storage read (2,100 gas) on every attestation and replacement, for a case the
+deployed resolver cannot produce.
+
+**Legacy units with an empty or inverted period.** v1 did not check `toTimestamp > fromTimestamp` in the registry.
+The deployed resolver always rejects such periods (`InvalidTimestamps()`: `toTimestamp` is derived as
+`from + readingCount · interval · 60` with both factors non-zero), so none can exist unless a directly authorized
+resolver wrote one. If one exists, it cannot be replaced after the upgrade: the replacement's record write reverts
+with `InvalidPeriod(from, to)`. The pre-upgrade check in section 3 finds them.
 
 **Replacements.** The old UID must be the current attestation of exactly `(projectId, from, to)`, otherwise
 `AttestationNotFound(oldUid)` (a zero `oldUid` is also rejected; v1 accepted it from a resolver on a free
@@ -101,13 +126,21 @@ suspending a suspended watcher reverts with `WatcherIsSuspended`, unsuspending a
 
 ### Trust model (unchanged by v2)
 
-The registry owner is fully trusted. Besides suspension it can **upgrade the implementation** (a new
-implementation can rewrite any storage) and **authorize any address as a resolver**, which can then call
-`recordAttestation` / `recordReplacement` directly — without EAS and without the resolver's checks — and so append
-or replace attestations of any project and move its totals. Watchers are isolated from each other, not from the
-owner; every such write is visible on-chain as an event, but nothing prevents it. Recommendation: make the registry
-owner a multisig (e.g. a Gnosis Safe) behind a timelock (e.g. OpenZeppelin `TimelockController`), so upgrades and
-resolver authorizations are announced and reviewable before they execute.
+The registry owner is fully trusted. Its powers (same list as the README trust model):
+
+1. **Upgrade the implementation** — a new implementation can rewrite any storage (history included).
+2. **Authorize any address as a resolver** — it can then call `recordAttestation` / `recordReplacement` directly,
+   without EAS and without the resolver's checks, append or replace attestations of any project and move its totals
+   (and reuse v1 UIDs, see [Legacy UIDs](#legacy-uids)).
+3. **Deauthorize any resolver** — removing the deployed resolver halts or censors every new attestation and
+   replacement protocol-wide; it does not rewrite history.
+4. **Suspend / unsuspend watchers** — censors one watcher's new attestations and project moves; no history change.
+5. **Transfer ownership** (two-step); renouncing is disabled.
+
+Watchers are isolated from each other, not from the owner; every such write is visible on-chain as an event, but
+nothing prevents it. Recommendation: make the registry owner a multisig (e.g. a Gnosis Safe) behind a timelock
+(e.g. OpenZeppelin `TimelockController`), so upgrades and resolver (de)authorizations are announced and reviewable
+before they execute.
 
 ### Removed
 
@@ -169,6 +202,15 @@ proposals, no suspended watchers, no records for v1 attestations.
 The upgrade is a single call on the **proxy** from the registry owner:
 `upgradeToAndCall(newImplementation, 0x)` (selector `0x4f1ef286`). No initializer runs (`data` is empty).
 
+0. **Pre-upgrade check (read-only): legacy units with `toTimestamp <= fromTimestamp`.** First list every resolver
+   the registry has ever authorized: the `ResolverAuthorized(resolver)` events of the proxy (block explorer
+   "Events" tab, or `eth_getLogs` with `address` = proxy and `topics[0]` = `keccak256("ResolverAuthorized(address)")`
+   from the proxy's deployment block). If the only addresses are deployed `EnergyAttestationResolver` contracts,
+   no such unit can exist and the check is done. Otherwise scan the proxy's `EnergyAttested` events (or the
+   subgraph's `energyAttestations { id fromTimestamp toTimestamp }`, paginated; The Graph cannot compare two
+   fields in a filter, so compare client-side) and list any with `toTimestamp <= fromTimestamp`. Such units cannot
+   be replaced after the upgrade (see [Legacy units with an empty or inverted period](#legacy-uids)); decide what to
+   do with them before upgrading.
 1. **Deploy the v2 implementation** from any funded account (the implementation is inert: its constructor
    calls `_disableInitializers()` and anyone deploying it gains no rights). Build from this commit with the
    repo's compiler settings (solc 0.8.28, optimizer 200 runs, `viaIR`, `cancun`) and verify it on the block
@@ -182,6 +224,10 @@ The upgrade is a single call on the **proxy** from the registry owner:
    npx hardhat run scripts/upgrade-registry-dry-run.ts
    ```
 
+   The in-process fork itself reports Hardhat's chain id (31337), so the script reads the **remote** chain id
+   from `FORK_URL` (one read-only `eth_chainId` call) and uses it both for the address lookup and for the
+   `chainId` of the printed transaction.
+
    The script checks the implementation has code, returns the UUPS `proxiableUUID`, and runs the same
    runtime bytecode as `contracts/EnergyRegistry.sol` in this tree (immutables and metadata hash masked);
    prints the transaction (`chainId`, `to` = proxy, `value` = 0, `data`, `operation` = 0 / CALL). Then, on the
@@ -190,8 +236,12 @@ The upgrade is a single call on the **proxy** from the registry owner:
    check of section 4 runs; finally a new attestation and a replacement of the v1 attestation go **through EAS
    under v2** and their records, totals and chain tip are checked. Any failed check exits with code 1.
    The resolver, EAS and schema UID are read from `deployment-addresses.json` for Polygon (137), Celo (42220)
-   and Amoy (80002); override them with `RESOLVER_ADDRESS`, `EAS_ADDRESS`, `SCHEMA_UID`. Optional
-   `KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid` adds the v1-lookup checks for a real attestation.
+   and Amoy (80002); override them with `RESOLVER_ADDRESS`, `EAS_ADDRESS`, `SCHEMA_UID`. The script stops if
+   the proxy, resolver or EAS address has no code. Optional
+   `KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid` adds the v1-lookup checks for a real attestation
+   (the uid is compared case-insensitively). The before/after comparison covers watcher and project IDs
+   1–`MAX_IDS` (default 200); when more exist, the script prints a `WARNING` naming the skipped range and the
+   `MAX_IDS` value that covers all, and the affected check labels say `SOME IDS SKIPPED`.
    Without `FORK_URL` it runs a self-contained local demo; without `NEW_IMPLEMENTATION` it deploys an
    implementation on the fork only and the printed calldata is illustrative.
 3. **Send the transaction** from the owner: with an EOA, call `upgradeToAndCall(newImplementation, "0x")`
@@ -202,18 +252,22 @@ The upgrade is a single call on the **proxy** from the registry owner:
 
 ## 4. Post-upgrade verification (read-only)
 
-The dry-run script runs exactly these checks on the fork (the last item as its end-to-end step); on the real
-chain they are read-only calls, except the last one, which is the next regular attestation.
+The dry-run script runs these checks on the fork (the last item as its end-to-end step). On the real chain they
+are read-only calls, except the last one, which is the next regular attestation; "unchanged" there means equal to
+the values read just before the upgrade.
 
-- `eth_getStorageAt(proxy, 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)` = new implementation
-  (an `Upgraded(address)` event was emitted by the proxy).
+- `eth_getStorageAt(proxy, 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)` = new implementation,
+  and the upgrade transaction emitted exactly one `Upgraded(newImplementation)` event from the proxy.
 - `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()` unchanged.
-- `getNextWatcherId()`, `getNextProjectId()` unchanged; for each watcher and project: `getWatcher`, `getProject`,
-  `getWatcherProjects`, the four `getTotal*` accumulators, `getProjectLastTimestamp`, `getProjectMetadataURI` unchanged.
+- `getNextWatcherId()`, `getNextProjectId()` unchanged; for watcher and project IDs 1–`MAX_IDS` (default 200; the
+  dry run warns when IDs are skipped): `getWatcher`, `getProject`, `getWatcherProjects`, the four `getTotal*`
+  accumulators, `getProjectLastTimestamp`, `getProjectMetadataURI` unchanged; for energy type ids 0–255:
+  `isEnergyTypeRegistered`, `getEnergyTypeName` unchanged.
 - `isAuthorizedResolver(<resolver>)` = true.
 - For a known v1 attestation `(projectId, from, to, uid)`: `getAttestedPeriodUID(projectId, from, to)` = `uid`,
-  `hasAttestationRecord(uid)` = false (v1 attestations have no record).
-- For every project: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
+  `hasAttestationRecord(uid)` = false (v1 attestations have no record). The dry run uses the attestation it
+  created under v1 on the fork, plus `KNOWN_ATTESTATION` when given.
+- For project IDs 1–`MAX_IDS`: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
 - New views answer: `isWatcherSuspended(1)` = false, `getPendingWatcherOwner(1)` = `0x0`,
   `getPendingEnergyTypeAdmin()` = `0x0`, `hasAttestationRecord(0x0)` = false.
 - `UPGRADE_INTERFACE_VERSION()` = `"5.0.0"`.
