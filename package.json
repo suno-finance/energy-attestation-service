@@ -17,7 +17,10 @@
     "verify:polygon": "hardhat verify --network polygon",
     "verify:celo": "hardhat verify --network celo",
     "copy-abi": "node -e \"const fs = require('fs'); const a = JSON.parse(fs.readFileSync('artifacts/contracts/EnergyRegistry.sol/EnergyRegistry.json', 'utf8')); delete a.ast; delete a.metadata; fs.writeFileSync('subgraph/abis/EnergyRegistry.json', JSON.stringify(a, null, 2) + '\\n');\"",
-    "export-abi": "hardhat run scripts/export-abi.ts"
+    "export-abi": "hardhat run scripts/export-abi.ts",
+    "deploy:registry-v2-impl:amoy": "hardhat run scripts/deploy-registry-v2-impl.ts --network amoy",
+    "deploy:registry-v2-impl:celo": "hardhat run scripts/deploy-registry-v2-impl.ts --network celo",
+    "deploy:registry-v2-impl:polygon": "hardhat run scripts/deploy-registry-v2-impl.ts --network polygon"
   },
   "keywords": [
     "ethereum",
