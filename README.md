@@ -61,7 +61,7 @@ With the goal of becoming an open standard for on-chain energy reporting.
 
 | Term                  | Definition                                                                         | Code Format                        | JSON Format                      |
 | --------------------- | ---------------------------------------------------------------------------------- | ---------------------------------- | -------------------------------- |
-| **Period**            | A time range for an attestation, bounded by `fromTimestamp` and `toTimestamp`      | `(fromTimestamp, toTimestamp)`     | `from_timestamp`, `to_timestamp` |
+| **Period**            | Half-open time range `[fromTimestamp, toTimestamp)` in Unix seconds (UTC); `toTimestamp` is exclusive | `(fromTimestamp, toTimestamp)`     | `from_timestamp`, `to_timestamp` |
 | **Attestation**       | A signed energy report stored on-chain via EAS, containing readings for a period   | Noun (singular/plural)             | Entity in JSON reports           |
 | **Reporting period**  | The time range covered by readings (equivalent to "period")                        | Used interchangeably with "period" | —                                |
 | **Energy**            | Watt-hours (Wh) accumulated over a period                                          | `uint256 energyWh`                 | `readings[]` (array)             |
@@ -107,7 +107,7 @@ uint64 projectId, uint32 readingCount, uint32 readingIntervalMinutes, uint256[] 
 | `readingCount`           | `uint32`    | Number of interval readings in this report (must equal `readings.length`) |
 | `readingIntervalMinutes` | `uint32`    | Interval length in **minutes** between readings                           |
 | `readings`               | `uint256[]` | Per-interval energy in **Wh** (array length must equal `readingCount`)    |
-| `fromTimestamp`          | `uint64`    | Start of the reporting period (Unix seconds)                              |
+| `fromTimestamp`          | `uint64`    | Start of the reporting period (Unix seconds, UTC, inclusive)              |
 | `method`                 | `string`    | Collection method: `"manual"`, `"iot"`, `"estimated"`, etc.               |
 | `metadataURI`            | `string`    | Optional URI pointing to supporting evidence (pass `""` for none)         |
 
@@ -116,8 +116,9 @@ uint64 projectId, uint32 readingCount, uint32 readingIntervalMinutes, uint256[] 
 
 The resolver derives:
 
-- `toTimestamp = fromTimestamp + readingCount * readingIntervalMinutes * 60`
-- `energyWh = sum(readings)` (may be `0` for maintenance/offline periods)
+- `toTimestamp = fromTimestamp + readingCount * readingIntervalMinutes * 60` (exclusive end of the period)
+- `energyWh = sum(readings)` (may be `0` for maintenance/offline periods; the registry stores it per attestation and rejects totals above `type(uint192).max`)
+- Reading `i` covers `[fromTimestamp + i·interval, fromTimestamp + (i+1)·interval)` with `interval = readingIntervalMinutes · 60 = (toTimestamp − fromTimestamp) / readingCount`
 
 Each reading is stored as **watt-hours (Wh)** as a `uint256` integer to avoid floating-point precision issues on-chain.
 
@@ -156,20 +157,20 @@ The `energyType` is stored on the **project** (set once at registration, never c
 | 13  | `hydrogen_fuel_cell` | Hydrogen fuel cell                                    |
 
 
-IDs 1–13 are pre-registered at deployment. A dedicated **energy type admin** role (set to the deployer at construction, transferable) can add or remove types without redeployment.
+IDs 1–13 are pre-registered by `initialize()`. A dedicated **energy type admin** role (set to the initial owner in `initialize()`, transferable in two steps) can add or remove types without redeployment.
 
-- Add a type: `registry.registerEnergyType(id, name)` — energy type admin only
-- Remove a type: `registry.removeEnergyType(id)` — energy type admin only
-- Transfer the admin role: `registry.transferEnergyTypeAdmin(newAdmin)` — current admin only
+- Add a type: `registry.registerEnergyType(id, name)` — energy type admin only. `id` must be 1–255 (`0` reverts with `InvalidEnergyType(0)`) and not currently registered (reverts with `EnergyTypeAlreadyRegistered(id)`; remove it first to rename)
+- Remove a type: `registry.removeEnergyType(id)` — energy type admin only. New projects can no longer use it; existing projects of that type keep it and keep attesting
+- Transfer the admin role: `registry.transferEnergyTypeAdmin(newAdmin)` (current admin; proposes, rejects `address(0)`), then `registry.acceptEnergyTypeAdmin()` from `newAdmin`. A new proposal overwrites the pending one; `getPendingEnergyTypeAdmin()` shows it
 
 ### Project Types
 
 A project's category is determined by its `energyType`, set **once at registration** and permanent:
 
 - `energyType = 0` → **consumer** — energy consumed by this project (operational load, carbon accounting, etc.)
-- `energyType = 1–13+` → **generator** — energy produced by this project; the ID specifies the generation source (solar, wind, hydro, etc.)
+- `energyType = 1–255` (registered at the time of project registration) → **generator** — energy produced by this project; the ID specifies the generation source (solar, wind, hydro, etc.)
 
-`getProjectType(projectId)` returns the conventional 0/1 flag (`0` = generator, `1` = consumer) derived from `energyType`. `getProjectEnergyType(projectId)` returns the raw stored value.
+`getProjectType(projectId)` returns the conventional 0/1 flag (`0` = generator, `1` = consumer) derived from `energyType` (an unknown project ID also returns `1`, since its stored `energyType` reads as `0`). `getProjectEnergyType(projectId)` returns the raw stored value; `getProjectContext(projectId)` returns `(registered, watcherId, energyType)` in one call.
 
 This prevents misclassification: a solar farm is registered with `energyType = 1` and will only ever accumulate generated energy — its attesters cannot accidentally submit consumption readings.
 
@@ -224,7 +225,7 @@ const data = AbiCoder.defaultAbiCoder().encode(
 );
 ```
 
-Batch reporting is supported via EAS's `multiAttest()` — useful for submitting multiple hourly readings in a single transaction.
+Batch reporting is supported via EAS's `multiAttest()` — useful for submitting several consecutive periods (each with its own readings) in a single transaction; they are processed in order, so each must start where the previous one ended.
 
 ---
 
@@ -267,6 +268,7 @@ To correct a previously submitted attestation, submit a new EAS attestation with
 - Any currently-authorized attester for the project can perform the replacement (not restricted to the original attester).
 - After the replacement is recorded, the old EAS attestation **can be revoked** by calling `EAS.revoke()` on it — the resolver allows this only for attestations that have already been replaced. The SDK's `overwriteAttestation()` handles this automatically (two transactions: replace, then revoke). On EAS explorer the old attestation will appear as revoked.
 - Use `getReplacementUID(uid)` to follow the replacement chain: it returns the new UID if the attestation was replaced, or `bytes32(0)` if it is still current.
+- The project must still be registered (a deregistered project cannot be corrected). Replacements stay allowed while the project's watcher is [suspended](#watcher-suspension), so a suspended watcher can correct its data.
 
 **Example flow:**
 
@@ -312,10 +314,12 @@ Replacements **atomically adjust the correct accumulator** (based on project typ
 | Increase energy            | Replace 5,000 Wh with 7,000 Wh                              | Accumulator += 2,000 Wh                                                |
 | Decrease energy            | Replace 5,000 Wh with 3,000 Wh                              | Accumulator -= 2,000 Wh                                                |
 | Zero reading (maintenance) | Replace 5,000 Wh with 0 Wh                                  | Accumulator -= 5,000 Wh (valid: represents offline/maintenance period) |
-| Project type mismatch      | Try to replace generator attestation for a consumer project | Reverts: `ReplacementProjectMismatch()`                                |
+| Different project          | Replacement data names a different `projectId` than the attestation in `refUID` | Reverts: `ReplacementProjectMismatch()` (resolver)        |
 
 
 All adjustments are **atomic** in a single transaction — old value subtracted, new value added, no intermediate state.
+
+**Which old value is subtracted.** Since registry v2 every recorded attestation has a per-UID record (`getAttestationRecord(uid)` → `(toTimestamp, energyWh)`), and a replacement subtracts the **stored** `energyWh` of the replaced attestation. Attestations recorded before the v2 upgrade have no record; for those the registry subtracts the `oldEnergyWh` supplied by the resolver (the sum of the old attestation's readings, read from EAS). `EnergyReplaced.oldEnergyWh` is always the value actually subtracted.
 
 ---
 
@@ -335,7 +339,7 @@ The contract is fully permissionless and multi-tenant. There is no central gatek
 
 **1. Watchers self-register**
 
-Any wallet can call `registerWatcher(name)` and become a watcher owner. No approval needed. The caller's wallet is permanently the watcher owner (until transferred).
+Any wallet can call `registerWatcher(name)` and become a watcher owner. No approval needed. The caller's wallet stays the watcher owner until a two-step ownership transfer completes.
 
 **2. Watchers manage their own projects**
 
@@ -357,39 +361,52 @@ This covers the IoT failover case: add both the device wallet and a manual backu
 
 - Watcher A's attesters **cannot** attest to Watcher B's projects
 - Watcher A's owner **cannot** modify Watcher B's projects or attesters
-- The contract enforces this at the EVM level — there is no admin override
+- The contract enforces this at the EVM level. The registry owner cannot modify any watcher's data; its only lever over a watcher is [suspension](#watcher-suspension), which blocks new attestations but never changes history
 
 **5. Energy accumulators**
 
-Every attestation updates four running totals, split by project type:
+The registry keeps four running totals (in Wh); each attestation updates the two that match its project's direction (the project total and its watcher's total):
 
 - Per-project generated: `getTotalGeneratedEnergy(projectId)`
 - Per-project consumed: `getTotalConsumedEnergy(projectId)`
 - Per-watcher generated: `getTotalGeneratedEnergyByWatcher(watcherId)`
 - Per-watcher consumed: `getTotalConsumedEnergyByWatcher(watcherId)`
 
-Consumer project attestations never inflate generation totals, and vice versa. Replacements adjust the correct accumulator automatically.
+Consumer project attestations never inflate generation totals, and vice versa. Replacements adjust the correct accumulator automatically. There is **no protocol-wide accumulator on-chain**: protocol-wide figures are computed by indexers such as the subgraph.
 
 **6. No duplicate periods**
 
-The registry prevents the same `(projectId, fromTimestamp, toTimestamp)` combination from being attested twice. To correct a period, use the [replacement mechanism](#corrections-via-replacement) -- submit a new attestation with `refUID` pointing to the original.
+The registry prevents the same `(projectId, fromTimestamp, toTimestamp)` combination from being attested twice (`PeriodAlreadyAttested`) and, more strictly, any second attestation starting at an already used `fromTimestamp` (`PeriodStartAlreadyAttested`). To correct a period, use the [replacement mechanism](#corrections-via-replacement) -- submit a new attestation with `refUID` pointing to the original.
 
 **7. Watcher ownership transfer**
 
-Watcher owners can hand off control via `transferWatcherOwnership(watcherId, newOwner)` — useful for key rotation or team changes.
+Watcher owners hand off control in two steps: `transferWatcherOwnership(watcherId, newOwner)` proposes a new owner (`address(0)` is rejected; a new proposal overwrites the pending one) and `acceptWatcherOwnership(watcherId)`, called by `newOwner`, completes it. Until then the current owner keeps full control; `getPendingWatcherOwner(watcherId)` shows the proposal. Useful for key rotation or team changes, and it prevents handing a watcher to a mistyped address.
 
 **8. Project transfer**
 
-The current watcher owner can move a project to another watcher via `transferProject(projectId, toWatcherId)`. All accumulated energy totals are migrated to the new watcher automatically. Useful when an external monitoring service takes over or a project is sold to another organization.
+The current watcher owner can move a registered project to another registered watcher via `transferProject(projectId, toWatcherId)`. All accumulated energy totals are migrated to the new watcher automatically. Per-project attesters stay with the project; watcher-wide attesters of the old watcher do not carry over. Neither watcher may be suspended. Useful when an external monitoring service takes over or a project is sold to another organization.
+
+<a id="watcher-suspension"></a>**9. Watcher suspension**
+
+The registry owner can `suspendWatcher(watcherId, reason)` and later `unsuspendWatcher(watcherId)` (events `WatcherSuspended(watcherId, reason)` / `WatcherUnsuspended(watcherId)`, view `isWatcherSuspended(watcherId)`). Suspension never deletes or alters history and never touches any accumulator. While a watcher is suspended:
+
+- new attestations for any of its projects revert with `WatcherIsSuspended(watcherId)`;
+- `registerProject` under it reverts;
+- `transferProject` from it or to it reverts (so its totals cannot be moved into a fresh watcher);
+- **replacements are still allowed**, so the watcher can correct its numbers; the owner unsuspends after verifying;
+- attester management, project metadata, deregistration and ownership transfers stay available.
+
+Because there is no protocol-wide accumulator on-chain, "excluding" a suspended watcher from global figures is the indexers' job (the subgraph is expected to exclude suspended watchers).
 
 ### Role summary
 
 
 | Role                  | Who                                  | Can do                                                                              |
 | --------------------- | ------------------------------------ | ----------------------------------------------------------------------------------- |
-| **Contract owner**    | Deployer wallet                      | Authorize/deauthorize resolvers, emergency pause/unpause                            |
-| **Energy type admin** | Deployer wallet (transferable)       | Register and remove generation energy types                                         |
-| **Watcher owner**     | Wallet that called `registerWatcher` | Register/deregister/transfer projects, manage attesters, transfer watcher ownership |
+| **Registry owner**    | Initial owner set in `initialize()` (two-step transferable) | Authorize/deauthorize resolvers, upgrade the registry (UUPS), suspend/unsuspend watchers |
+| **Resolver owner**    | Resolver deployer (two-step transferable) | Emergency pause/unpause of that resolver                                       |
+| **Energy type admin** | Initial registry owner (two-step transferable) | Register and remove generation energy types                                  |
+| **Watcher owner**     | Wallet that called `registerWatcher` | Register/deregister/transfer projects, manage attesters and metadata, propose a new watcher owner |
 | **Attester**          | Wallet whitelisted by watcher owner  | Submit energy attestations for authorized projects                                  |
 | **Anyone**            | Any wallet                           | Register a new watcher, read all public data                                        |
 
@@ -570,9 +587,9 @@ The contract treats `watcher.owner` as a plain address — it calls `msg.sender 
 
 **If you already registered with an EOA:**
 
-- Call `transferWatcherOwnership(watcherId, safeAddress)` from the current EOA to transfer control to the Safe
+- Call `transferWatcherOwnership(watcherId, safeAddress)` from the current EOA, then execute `acceptWatcherOwnership(watcherId)` as a Safe transaction. Control moves only when the Safe accepts
 
-> The contract owner (deployer) address should also be a multisig for the same reasons — it controls resolver authorization and emergency pause.
+> The registry owner should also be a multisig for the same reasons — it controls upgrades, resolver authorization and watcher suspension. The resolver owner controls the emergency pause.
 
 ---
 
@@ -605,10 +622,11 @@ The system is built around a permanent state layer and a replaceable logic layer
 │              — deployed once per schema version —                         │
 │                                                                           │
 │  • Validates: attester authorized, project active, data format valid      │
-│  • Stateless: only stores the registry address (immutable)                │
+│  • No attestation data: registry address (immutable), owner, paused flag  │
 │  • Can be paused by owner to block new attestations                       │
 └────────┬──────────────────────────────────────────────────────────────────┘
-         │  read: isProjectRegistered(), isProjectAttester(), getProjectType()
+         │  read: isProjectRegistered(), getProjectWatcherId(), isProjectAttester(),
+         │        isWatcherAttester(), getReplacementUID() (on revoke)
          │  write: recordAttestation(), recordReplacement()
          ▼
 ┌───────────────────────────────────────────────────────────────────────────┐
@@ -637,13 +655,13 @@ Deployed **once per network**. Holds all watcher, project, attester, and energy 
 
 Deployed as a **UUPS upgradeable proxy** (EIP-1967): the proxy address never changes; the implementation behind it can be upgraded to fix bugs or add features while preserving all on-chain state.
 
-**Ownership:** contract owner. Only the owner can authorize/deauthorize resolvers and upgrade the implementation.
+**Ownership:** registry owner (`Ownable2Step`, renounce disabled). Only the owner can authorize/deauthorize resolvers, upgrade the implementation and suspend/unsuspend watchers. Since v2 the registry itself also enforces that the project is registered and its watcher not suspended on every write.
 
 ### `EnergyAttestationResolver.sol` — Replaceable Logic
 
 The EAS hook contract. EAS calls it on every `attest`/`revoke`. It validates the data (project registered, attester authorized, data well-formed) and delegates all state reads/writes to the registry.
 
-The resolver is **stateless** except for the immutable registry address. It can be replaced without migrating any data. Multiple versions can run simultaneously during a migration window.
+The resolver holds **no attestation data**: only the immutable registry address, its owner (`Ownable2Step`) and the paused flag. It can be replaced without migrating any data. Multiple versions can run simultaneously during a migration window.
 
 **Ownership:** contract owner. Only the owner can pause/unpause.
 
@@ -658,16 +676,19 @@ All state is publicly readable from `EnergyRegistry`. For historical queries, ti
 
 | Function                           | Returns          | Notes                                                                                    |
 | ---------------------------------- | ---------------- | ---------------------------------------------------------------------------------------- |
-| `getWatcher(watcherId)`            | `Watcher` struct | `id`, `name`, `owner`                                                                    |
+| `getWatcher(watcherId)`            | `Watcher` struct | Fields: `owner` (address), `registered` (bool), `name` (string)                          |
 | `isWatcherRegistered(watcherId)`   | `bool`           |                                                                                          |
+| `getPendingWatcherOwner(watcherId)` | `address`       | Owner proposed by `transferWatcherOwnership`; `0x0` if none                              |
+| `isWatcherSuspended(watcherId)`    | `bool`           | `true` while the registry owner has the watcher suspended                                |
 | `getNextWatcherId()`               | `uint64`         | Iterate `1..nextWatcherId-1` to enumerate all watchers                                   |
 | `getProject(projectId)`            | `Project` struct | Fields: `watcherId` (uint64), `registered` (bool), `energyType` (uint8), `name` (string) |
 | `getProjectEnergyType(projectId)`  | `uint8`          | Raw stored value: `0` = consumer, `1–N` = generator energy source                        |
 | `getProjectType(projectId)`        | `uint8`          | Derived: `0` = generator (energyType≠0), `1` = consumer (energyType=0)                   |
 | `isProjectRegistered(projectId)`   | `bool`           | `false` for deregistered projects                                                        |
+| `getProjectContext(projectId)`     | `(bool, uint64, uint8)` | `(registered, watcherId, energyType)` in one call                                 |
 | `getProjectWatcherId(projectId)`   | `uint64`         | Which watcher owns this project                                                          |
 | `getNextProjectId()`               | `uint64`         | Iterate `1..nextProjectId-1` to enumerate all projects                                   |
-| `getWatcherProjects(watcherId)`    | `uint64[]`       | All project IDs ever registered under the watcher (including deregistered)               |
+| `getWatcherProjects(watcherId)`    | `uint64[]`       | Project IDs currently assigned to the watcher (including deregistered; transferred-away projects removed, order not guaranteed) |
 | `getProjectMetadataURI(projectId)` | `string`         | Off-chain metadata URI; `""` if not set                                                  |
 
 
@@ -687,8 +708,10 @@ All state is publicly readable from `EnergyRegistry`. For historical queries, ti
 | --------------------------------------------- | --------------------------------------------------- |
 | `getTotalGeneratedEnergy(projectId)`          | `uint256` Wh — lifetime generation for the project  |
 | `getTotalConsumedEnergy(projectId)`           | `uint256` Wh — lifetime consumption for the project |
-| `getTotalGeneratedEnergyByWatcher(watcherId)` | `uint256` Wh — sum across all watcher projects      |
-| `getTotalConsumedEnergyByWatcher(watcherId)`  | `uint256` Wh — sum across all watcher projects      |
+| `getTotalGeneratedEnergyByWatcher(watcherId)` | `uint256` Wh — sum across the watcher's current projects |
+| `getTotalConsumedEnergyByWatcher(watcherId)`  | `uint256` Wh — sum across the watcher's current projects |
+
+There is no protocol-wide total on-chain; sum per watcher off-chain (or use the subgraph).
 
 
 ### Attestation period & chain lookups
@@ -696,8 +719,10 @@ All state is publicly readable from `EnergyRegistry`. For historical queries, ti
 
 | Function                                                      | Returns   | Notes                                                                                |
 | ------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------ |
-| `getAttestedPeriodUID(projectId, fromTimestamp, toTimestamp)` | `bytes32` | EAS attestation UID for the given period; `bytes32(0)` if none                       |
-| `getAttestedPeriodStartUID(projectId, fromTimestamp)`         | `bytes32` | UID that occupies the start timestamp; `bytes32(0)` if free (strict-start debugging) |
+| `getAttestedPeriodUID(projectId, fromTimestamp, toTimestamp)` | `bytes32` | Current (not replaced) UID for exactly that period; `bytes32(0)` if none             |
+| `getAttestedPeriodStartUID(projectId, fromTimestamp)`         | `bytes32` | Current UID that occupies the start timestamp; `bytes32(0)` if free (strict-start debugging) |
+| `getAttestationRecord(uid)`                                   | `(uint64, uint256)` | `(toTimestamp, energyWh)` stored by registry v2 for every attestation it recorded (replaced ones included); `(0, 0)` for unknown UIDs and attestations recorded before the v2 upgrade |
+| `hasAttestationRecord(uid)`                                   | `bool`    | `true` if the UID has a v2 record                                                    |
 | `getProjectLastTimestamp(projectId)`                          | `uint64`  | `toTimestamp` of the last attestation in the chain; `0` if no attestations yet       |
 | `getReplacementUID(uid)`                                      | `bytes32` | New UID if the attestation was replaced; `bytes32(0)` if still current               |
 
@@ -710,7 +735,9 @@ All state is publicly readable from `EnergyRegistry`. For historical queries, ti
 | Function                     | Returns  |
 | ---------------------------- | -------- |
 | `isEnergyTypeRegistered(id)` | `bool`   |
-| `getEnergyTypeName(id)`      | `string` |
+| `getEnergyTypeName(id)`      | `string` (`""` if not registered) |
+| `getEnergyTypeAdmin()`       | `address` |
+| `getPendingEnergyTypeAdmin()` | `address` (`0x0` if no proposal) |
 
 
 ### Resolver authorization
@@ -731,18 +758,24 @@ All events are emitted by `EnergyRegistry` so they persist across resolver upgra
 | Event                                                                                                | Indexed fields                              | Other fields         | Notes                                                         |
 | ---------------------------------------------------------------------------------------------------- | ------------------------------------------- | -------------------- | ------------------------------------------------------------- |
 | `WatcherRegistered(watcherId, name, owner)`                                                          | `watcherId`, `owner`                        | `name`               |                                                               |
-| `WatcherOwnershipTransferred(watcherId, previousOwner, newOwner)`                                    | `watcherId`, `previousOwner`, `newOwner`    |                      |                                                               |
+| `WatcherOwnershipTransferStarted(watcherId, currentOwner, pendingOwner)`                             | `watcherId`, `currentOwner`, `pendingOwner` |                      | v2: emitted by `transferWatcherOwnership` (proposal only)     |
+| `WatcherOwnershipTransferred(watcherId, previousOwner, newOwner)`                                    | `watcherId`, `previousOwner`, `newOwner`    |                      | Since v2 emitted on `acceptWatcherOwnership`                  |
+| `WatcherSuspended(watcherId, reason)`                                                                | `watcherId`                                 | `reason`             | v2                                                            |
+| `WatcherUnsuspended(watcherId)`                                                                      | `watcherId`                                 |                      | v2                                                            |
 | `ProjectRegistered(projectId, watcherId, name, energyType)`                                          | `projectId`, `watcherId`                    | `name`, `energyType` | `energyType`: 0=consumer, 1–N=generator                       |
 | `ProjectDeregistered(projectId)`                                                                     | `projectId`                                 |                      |                                                               |
 | `ProjectTransferred(projectId, fromWatcherId, toWatcherId)`                                          | `projectId`, `fromWatcherId`, `toWatcherId` |                      |                                                               |
-| `AttesterAdded(projectId, attester)`                                                                 | `projectId`, `attester`                     |                      | `projectId=0` means watcher-wide scope                        |
-| `AttesterRemoved(projectId, attester)`                                                               | `projectId`, `attester`                     |                      | `projectId=0` means watcher-wide scope                        |
-| `EnergyAttested(projectId, fromTimestamp, toTimestamp, energyWh, attester, energyType, metadataURI)` | `projectId`, `attester`                     | all others           | `energyType` is read from project (0=consumer, 1–N=generator) |
-| `EnergyReplaced(projectId, oldUid, newUid, oldEnergyWh, newEnergyWh, attester, metadataURI, newReadings)` | `projectId`, `oldUid`, `newUid`        | all others           | Emitted when an attestation is replaced via `refUID`; `newReadings` carries the replacement readings for indexers |
+| `AttesterAdded(projectId, attester)`                                                                 | `projectId`, `attester`                     |                      | Per-project whitelist                                         |
+| `AttesterRemoved(projectId, attester)`                                                               | `projectId`, `attester`                     |                      | Per-project whitelist                                         |
+| `WatcherAttesterAdded(watcherId, attester)`                                                          | `watcherId`, `attester`                     |                      | Watcher-wide whitelist                                        |
+| `WatcherAttesterRemoved(watcherId, attester)`                                                        | `watcherId`, `attester`                     |                      | Watcher-wide whitelist                                        |
+| `EnergyAttested(projectId, uid, fromTimestamp, toTimestamp, energyWh, attester, energyType, metadataURI, readings)` | `projectId`, `uid`, `attester` | all others | `energyType` is read from the project (0=consumer, 1–255=generator); `readings` in Wh |
+| `EnergyReplaced(projectId, oldUid, newUid, fromTimestamp, toTimestamp, oldEnergyWh, newEnergyWh, attester, metadataURI, newReadings)` | `projectId`, `oldUid`, `attester` | all others | Emitted when an attestation is replaced via `refUID`; `oldEnergyWh` is the value actually subtracted (see [Accumulator Adjustment](#accumulator-adjustment-in-replacement)); `newReadings` carries the replacement readings for indexers |
 | `ProjectMetadataURISet(projectId, uri)`                                                              | `projectId`                                 | `uri`                |                                                               |
 | `EnergyTypeRegistered(id, name)`                                                                     | `id`                                        | `name`               |                                                               |
 | `EnergyTypeRemoved(id, name)`                                                                        | `id`                                        | `name`               |                                                               |
-| `EnergyTypeAdminTransferred(previousAdmin, newAdmin)`                                                | `previousAdmin`, `newAdmin`                 |                      |                                                               |
+| `EnergyTypeAdminTransferStarted(currentAdmin, pendingAdmin)`                                         | `currentAdmin`, `pendingAdmin`              |                      | v2: emitted by `transferEnergyTypeAdmin` (proposal only)      |
+| `EnergyTypeAdminTransferred(previousAdmin, newAdmin)`                                                | `previousAdmin`, `newAdmin`                 |                      | Since v2 emitted on `acceptEnergyTypeAdmin`                   |
 | `ResolverAuthorized(resolver)`                                                                       | `resolver`                                  |                      |                                                               |
 | `ResolverDeauthorized(resolver)`                                                                     | `resolver`                                  |                      |                                                               |
 
@@ -760,21 +793,28 @@ Errors are reverted by the contracts. Integrations and off-chain tooling should 
 | --------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `WatcherNotRegistered(watcherId)`                               | Watcher ID does not exist                                                          |
 | `UnauthorizedWatcherOwner(caller, watcherId)`                   | `msg.sender` is not the watcher owner                                              |
-| `ProjectNotRegistered(projectId)`                               | Project ID does not exist or was deregistered                                      |
-| `AttesterAlreadyAuthorized(attester, projectId)`                | Adding an attester that is already whitelisted                                     |
-| `AttesterNotAuthorized(attester, projectId)`                    | Removing an attester that is not whitelisted                                       |
+| `ProjectNotRegistered(projectId)`                               | Project ID does not exist or was deregistered (management calls; since v2 also `recordAttestation`/`recordReplacement`) |
+| `AttesterAlreadyAuthorized(attester, projectId)`                | Adding an attester that is already whitelisted (`projectId = 0` for watcher-wide)  |
+| `AttesterNotAuthorized(attester, projectId)`                    | Removing an attester that is not whitelisted (`projectId = 0` for watcher-wide)    |
 | `EmptyAttesterArray()`                                          | Batch add/remove called with empty array                                           |
 | `UnauthorizedResolver(caller)`                                  | Resolver not in authorized list tried to write state                               |
-| `PeriodAlreadyAttested(projectId, fromTimestamp, toTimestamp)`  | Exact period already has an active attestation                                     |
-| `PeriodStartAlreadyAttested(projectId, fromTimestamp)`          | A different attestation already starts at this timestamp                           |
-| `InvalidEnergyType(energyType)`                                 | `registerProject` called with `energyType` that is neither 0 nor a registered type |
+| `PeriodAlreadyAttested(projectId, fromTimestamp, toTimestamp)`  | Exact period already has a current attestation                                     |
+| `PeriodStartAlreadyAttested(projectId, fromTimestamp)`          | A current attestation with a different `toTimestamp` already starts at this timestamp |
+| `InvalidEnergyType(energyType)`                                 | `registerProject` with an `energyType` that is neither 0 nor registered; `registerEnergyType(0)` |
 | `UnauthorizedEnergyTypeAdmin(caller)`                           | Caller is not the energy type admin                                                |
 | `EnergyTypeNotRegistered(id)`                                   | Tried to remove a type that is not registered                                      |
+| `EnergyTypeAlreadyRegistered(id)`                               | v2: `registerEnergyType` with an id that is already registered                     |
 | `NonSequentialAttestation(projectId, expectedFrom, actualFrom)` | Attestation `fromTimestamp` does not match the chain tip                           |
-| `DirectRevocationBlocked(projectId)`                            | Direct EAS revocations are blocked                                                 |
-| `ReplacementPeriodMismatch(uint64, uint64, uint64, uint64)`     | Replacement period does not match the original                                     |
-| `AttestationNotFound(uid)`                                      | Old UID not found at the expected period                                           |
+| `DirectRevocationBlocked(projectId)`                            | `recordRevocation` (always reverts; the current resolver blocks revocations itself and never calls it) |
+| `ReplacementPeriodMismatch(projectId, expectedFrom, actualFrom, expectedTo, actualTo)` | Declared but never thrown by the registry (kept for ABI stability); the resolver's `ReplacementPeriodMismatch()` is the one you will see |
+| `AttestationNotFound(uid)`                                      | Old UID is not the current attestation of exactly that period (or is `bytes32(0)`) |
 | `AttestationAlreadyReplaced(uid)`                               | Attestation was already replaced                                                   |
+| `EnergyValueTooLarge(energyWh)`                                 | v2: attestation or replacement total above `type(uint192).max` Wh                  |
+| `WatcherIsSuspended(watcherId)`                                 | v2: new attestation, `registerProject` or `transferProject` involving a suspended watcher; `suspendWatcher` on a suspended watcher |
+| `WatcherNotSuspended(watcherId)`                                | v2: `unsuspendWatcher` on a watcher that is not suspended                          |
+| `ZeroAddress()`                                                 | v2: `transferWatcherOwnership` / `transferEnergyTypeAdmin` to `address(0)`         |
+| `UnauthorizedPendingWatcherOwner(caller, watcherId)`            | v2: `acceptWatcherOwnership` by an address that is not the pending owner           |
+| `UnauthorizedPendingEnergyTypeAdmin(caller)`                    | v2: `acceptEnergyTypeAdmin` by an address that is not the pending admin            |
 
 
 `**EnergyAttestationResolver**`
@@ -790,7 +830,7 @@ Errors are reverted by the contracts. Integrations and off-chain tooling should 
 | `InvalidReadingsLength(readingCount, readingsLength)` | `readings.length != readingCount`                                 |
 | `TimestampOverflow()`                                 | Computed `toTimestamp` exceeds `uint64.max`                       |
 | `InvalidMethod()`                                     | `method` field is an empty string                                 |
-| `DirectRevocationBlocked()`                           | Direct EAS revocations are blocked                                |
+| `DirectRevocationBlocked()`                           | EAS revocation of an attestation that has not been replaced       |
 | `ReplacementPeriodMismatch()`                         | Replacement period does not match the original                    |
 | `ReplacementProjectMismatch()`                        | Replacement targets a different project                           |
 
@@ -805,7 +845,7 @@ Quick reference for developers encountering failures:
 | Scenario                                           | Error                                                           | Root Cause                                                           | Fix                                                                                                                                       |
 | -------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | **Submit second attestation with gap**             | `NonSequentialAttestation(projectId, expectedFrom, actualFrom)` | `fromTimestamp` doesn't match previous `toTimestamp`                 | Call `getProjectLastTimestamp(projectId)` to find the correct starting timestamp; pass `--replace <uid>` flag if correcting existing data |
-| **Try to directly revoke an attestation**          | `DirectRevocationBlocked(projectId)`                            | Direct EAS revocation is forbidden to preserve chain integrity       | Use the replacement mechanism instead: submit a new attestation with `refUID = oldUid`                                                    |
+| **Try to directly revoke an attestation**          | `DirectRevocationBlocked()` (resolver)                          | Direct EAS revocation is forbidden to preserve chain integrity       | Use the replacement mechanism instead: submit a new attestation with `refUID = oldUid`                                                    |
 | **Replace attestation with different time period** | `ReplacementPeriodMismatch(...)`                                | Replacement must use same `fromTimestamp` and `toTimestamp`          | Keep the period identical; only change readings, method, or metadataURI                                                                   |
 | **Replace attestation for wrong project**          | `ReplacementProjectMismatch()`                                  | The `refUID` attestation belongs to a different project              | Ensure the old UID and new data are for the same project                                                                                  |
 | **Unauthorized wallet submits attestation**        | `UnauthorizedAttester(wallet)`                                  | Wallet is not on project or watcher-wide whitelist                   | Add the wallet via `addAttester(projectId, wallet)` or `addWatcherAttester(watcherId, wallet)`                                            |
@@ -814,6 +854,7 @@ Quick reference for developers encountering failures:
 | **Period already attested**                        | `PeriodAlreadyAttested(projectId, from, to)`                    | Same exact period exists as active attestation                       | Use replacement mechanism (with `refUID`) to correct it                                                                                   |
 | **Attestation timestamps overflow**                | `TimestampOverflow()`                                           | Computed `toTimestamp` exceeds uint64.max                            | Use smaller `readingCount` or `readingIntervalMinutes`                                                                                    |
 | **Empty readings array**                           | `InvalidReadingsLength(readingCount, 0)`                        | Provided 0 readings but `readingCount > 0`                           | Ensure `readings.length == readingCount`                                                                                                  |
+| **Watcher suspended**                              | `WatcherIsSuspended(watcherId)`                                 | The registry owner suspended the project's watcher                   | Replacements still work; contact the registry owner to review and unsuspend                                                               |
 
 
 ---
@@ -826,7 +867,7 @@ There are three types of protocol changes, each with a different scope, cost, an
 |---|---|---|---|---|
 | **Energy type** | runtime call, no deploy | No | No | No |
 | **Resolver upgrade** | new resolver contract + new schema | No | Schema UID only | No |
-| **Registry upgrade** | new registry implementation (UUPS) | No | No | No |
+| **Registry upgrade** | new registry implementation (UUPS) | Only to index new events (no reindex of existing data) | No | No |
 
 ---
 
@@ -835,7 +876,7 @@ There are three types of protocol changes, each with a different scope, cost, an
 Energy types (solar, wind, hydro, etc.) are stored in the registry at runtime. Adding a new type is a single on-chain call — no contract deployment, no subgraph change, no watcher action needed.
 
 ```
-owner wallet
+energy type admin wallet
     │
     └─► registry.registerEnergyType(14, "offshore_solar")
                     │
@@ -843,7 +884,7 @@ owner wallet
                         emits EnergyTypeRegistered(14, "offshore_solar")
 ```
 
-**When to use:** new energy source needs to be tracked. The `uint8` key supports IDs 0–255 (0 is reserved as consumer sentinel; 1–13 pre-registered at deploy time; 14–255 available).
+**When to use:** new energy source needs to be tracked. The `uint8` key supports IDs 0–255 (0 is reserved as consumer sentinel and cannot be registered; 1–13 pre-registered at deploy time; 14–255 available; registering an id that is already registered reverts).
 
 ---
 
@@ -955,25 +996,29 @@ EAS ──► ResolverV2 ──► [Proxy: 0xABCD]      EAS ──► ResolverV2
            registry.getWatcher(1) still returns correct data
 ```
 
+The v2 upgrade (per-UID records, suspension, two-step transfers) is documented step by step in [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md), including a dry-run script that prints the `upgradeToAndCall` calldata for a Safe and simulates the upgrade on a fork.
+
 #### Storage safety rules (mandatory)
 
 ```
+// Slots 0–1 are Ownable/Ownable2Step (_owner, _pendingOwner).
 // V1 state variables (DO NOT TOUCH):
 mapping(address => bool) private _authorizedResolvers;   // slot 2
 mapping(uint64 => Watcher) private _watchers;            // slot 3
 uint64 private _nextWatcherId;                           // slot 4
-// ... (slots 5–21) ...
+// ... (slots 5–20) ...
 address private _energyTypeAdmin;                        // slot 21
-uint256[50] private __gap;                               // slots 22–71
+// v1: uint256[50] private __gap;                        // slots 22–71
 
-// V2: adding 2 new variables → reduce gap from 50 to 48
-address private _energyTypeAdmin;                        // slot 21  ← unchanged
-address private _newFeatureAddress;                      // slot 22  ← new variable
-uint256 private _newFeatureConfig;                       // slot 23  ← new variable
-uint256[48] private __gap;                               // slots 24–71  ← 50 - 2 = 48
+// V2 (current): 4 new variables → gap reduced from 50 to 46
+mapping(bytes32 => AttestationRecord) private _attestationRecords; // slot 22
+mapping(uint64 => bool) private _suspendedWatchers;               // slot 23
+mapping(uint64 => address) private _pendingWatcherOwners;         // slot 24
+address private _pendingEnergyTypeAdmin;                          // slot 25
+uint256[46] private __gap;                                        // slots 26–71
 ```
 
-Rule: **consumed slots + remaining gap must always equal 50.**
+Rule: **consumed slots + remaining gap must always equal 50.** `test/RegistryUpgrade.test.ts` diffs the solc storage layout against the live v1 implementation and runs OpenZeppelin's `validateUpgrade`.
 
 **When to use:** adding new on-chain aggregation fields, changing registry data structures, fixing a state-management bug in `recordAttestation`/`recordReplacement`. Do not use for attestation validation changes — that is a resolver upgrade.
 
@@ -1007,6 +1052,8 @@ The Energy Attestation Service subgraph indexes all `EnergyRegistry` events and 
 | Polygon Mainnet | `matic` | `energy-attestation-service-polygon` | 84975722 |
 | Celo Mainnet | `celo` | `energy-attestation-service-celo` | 63171252 |
 | Polygon Amoy (testnet) | `polygon-amoy` | `energy-attestation-service-amoy` | 35894534 |
+
+> Registry v2 events (`WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`, `EnergyTypeAdminTransferStarted`) are in the subgraph ABI but not handled yet; until then `Protocol` totals include suspended watchers and ownership transfers are logged only when accepted (`WatcherOwnershipTransferred`).
 
 ### Entities
 
@@ -1320,14 +1367,16 @@ Attester : 0xAbc...
 
 Energy report JSON path [default: examples/energy_report.json]:
   → Project: generator (solar_pv)
+  → No prior attestations — first attestation can start at any timestamp
 
 ─────────────────────────────────────────────
   Attestation summary
-  Project ID  : 1
+  Project ID  : 11
   Type        : generator (solar_pv)
-  Period      : 1741996800 → 1742000400 (derived)
-  Readings    : 60 × 1 min
-  Energy      : 5,000 Wh
+  Mode        : NEW
+  Period      : 1773792001 → 1773878401 (derived)
+  Readings    : 24 × 60 min
+  Energy      : 9,443 Wh
   Method      : manual
 ─────────────────────────────────────────────
 
@@ -1342,7 +1391,7 @@ Submitting...
 **Notes:**
 
 - `energyType` is no longer prompted — it is read from the project registration and shown as context only
-- The script loads readings from a JSON report file; a manual entry mode is also available
+- The script loads readings from a JSON report file (`examples/energy_report.json` by default — edit its `project_id` and `from_timestamp` for your project); a manual entry mode is also available
 - Reporting period and energy are derived from `fromTimestamp`, `readingCount`, and `readingIntervalMinutes`
 - Collection method defaults to `manual` if not set in the report file
 - Metadata URI is optional — paste an IPFS CID or HTTPS URL to attach supporting evidence, or leave blank
@@ -1350,7 +1399,7 @@ Submitting...
 - Pass `--replace <uid>` to correct an existing attestation instead of creating a new one
 - The summary shows `Mode: NEW` or `Mode: REPLACE` accordingly
 
-### Step 6 — Query on-chain totals
+### Step D — Query on-chain totals
 
 To verify the attestation was recorded and check energy totals for your watcher:
 
@@ -1383,7 +1432,7 @@ To skip the prompt, pass the watcher ID via env var:
 WATCHER_ID=1 npx hardhat run scripts/query-watcher.ts --network amoy
 ```
 
-### Step 7 — Verify on EAS Explorer
+### Step E — Verify on EAS Explorer
 
 After attesting, search by your wallet address or schema UID to see all attestations.
 
@@ -1443,7 +1492,7 @@ Checks all files in `scripts/` and `test/`. Uses `typescript-eslint` with unused
 npx hardhat test
 ```
 
-186 tests covering:
+250 tests covering:
 
 **Core Attestation & Chain Enforcement:**
 
@@ -1490,9 +1539,19 @@ npx hardhat test
 - Batch operations and boundary values
 - Deregistered project behavior (blocking new attestations and replacements)
 
+**Registry v2 and upgrade safety:**
+
+- Per-UID records, uint192 bound, stored-value subtraction and the legacy fallback
+- Two-step watcher ownership and energy type admin transfers; energy type hygiene
+- Watcher suspension matrix (including a project-transfer laundering attempt)
+- v1 → v2 upgrade of a populated proxy: every view unchanged, legacy duplicate/replacement/lookup behavior, storage-layout diff, OpenZeppelin `validateUpgrade`
+- Gas snapshot of v1 vs v2 through the real EAS contracts (`test/Gas.test.ts`)
+
 ---
 
-**Scripts Reference** (quick lookup of available deployment and interaction scripts)
+## Scripts Reference
+
+Quick lookup of available deployment and interaction scripts.
 
 
 | Script                       | Purpose                                                                    |
@@ -1502,6 +1561,8 @@ npx hardhat test
 | `scripts/setup.ts`           | Interactive — register a watcher or a project with attester                |
 | `scripts/attest.ts`          | Interactive — submit an energy attestation with guided prompts             |
 | `scripts/query-watcher.ts`   | Print a full energy summary for a watcher (totals + per-project breakdown) |
+| `scripts/seed.ts`            | Testnet demo data: one watcher, two projects, 10 days of hourly readings   |
+| `scripts/upgrade-registry-dry-run.ts` | Print the registry v2 `upgradeToAndCall` calldata and simulate it on a fork (no keys, nothing broadcast) |
 
 
 
@@ -1513,11 +1574,12 @@ npx hardhat test
 - **Duplicate period detection** — prevents double-counting; same period can only be attested once per project; use the replacement mechanism to correct. Additionally, the registry enforces **strict start-time uniqueness**: only one attestation per `(projectId, fromTimestamp)` even if durations differ.
 - **No direct revocation** — `EAS.revoke()` is blocked at the resolver level; corrections are only possible via the replacement mechanism, preserving sequential chain integrity
 - **Metadata URI** — only the watcher owner can update the metadata URI; use IPFS for immutable certificate snapshots
-- **Emergency pause** — call `pause()` on the resolver from the contract owner wallet if a bug is discovered; all attestations and replacements are blocked while paused
-- **Registry is permanent** — never replace or upgrade the registry; all historical data, accumulators, and event history live there
+- **Emergency pause** — call `pause()` on the resolver from the resolver owner wallet if a bug is discovered; all attestations and replacements through that resolver are blocked while paused
+- **Watcher suspension** — the registry owner can suspend a misbehaving watcher: new attestations, project registration and project transfers are blocked, replacements stay allowed, history is never altered
+- **Registry address is permanent** — never redeploy the registry; all historical data, accumulators, and event history live behind its proxy. Its implementation can be upgraded (UUPS, owner only, storage-compatible) without moving any state
 - **Resolver is replaceable** — deploy a new resolver, authorize it, register a new schema, notify watchers of the new schema UID
-- **Contract ownership** — use `transferOwnership()` (two-step via `Ownable2Step`) to hand off the global pause role; `renounceOwnership` is permanently disabled on both contracts
-- **Watcher ownership — use `transferWatcherOwnership()` for key rotation; there is no recovery if the watcher owner key is lost, so use a hardware wallet or multisig
+- **Contract ownership** — use `transferOwnership()` then `acceptOwnership()` (two-step via `Ownable2Step`) to hand off the registry owner role (upgrades, resolver authorization, suspension) or the resolver owner role (pause); `renounceOwnership` is permanently disabled on both contracts
+- **Watcher ownership** — use `transferWatcherOwnership()` + `acceptWatcherOwnership()` for key rotation; there is no recovery if the watcher owner key is lost, so use a hardware wallet or multisig
 
 ---
 

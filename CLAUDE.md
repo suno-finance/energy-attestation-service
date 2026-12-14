@@ -11,7 +11,7 @@ An on-chain public good that allows any energy-related project to attest energy 
 - **Framework**: Hardhat
 - **Solidity**: 0.8.28
 - **EAS Contracts**: `@ethereum-attestation-service/eas-contracts`
-- **Target Network**: Celo (mainnet)
+- **Target Networks**: Polygon and Celo mainnets, Polygon Amoy testnet (addresses in `deployment-addresses.json`)
 - **Attestation Mode**: On-chain only
 
 ## EAS Contract Addresses
@@ -32,22 +32,21 @@ An on-chain public good that allows any energy-related project to attest energy 
 ### Core Components
 
 1. **EAS Schema** -- Registered on EAS SchemaRegistry, defines the energy attestation data structure
-2. **EnergyAttestationResolver** -- Custom resolver contract attached to the schema that enforces:
-   - Attester whitelisting (only authorized addresses can submit attestations)
-   - Data validation (energy values, timestamp ranges, etc.)
-   - State tracking (project registry, aggregated energy totals)
-3. **Deployment & interaction scripts** -- Hardhat scripts for deploying, registering schemas, and submitting attestations
+2. **EnergyAttestationResolver** -- Custom resolver attached to the schema (immutable once deployed): attester whitelisting checks and data validation; it delegates all state to the registry
+3. **EnergyRegistry** -- UUPS-upgradeable state contract (proxy address is permanent): watchers, projects, attesters, per-UID records, accumulators, all events. Current implementation is v2 (see `docs/UPGRADE-v2.md`)
+4. **Deployment & interaction scripts** -- Hardhat scripts for deploying, registering schemas, and submitting attestations
 
 ### Schema Design
 
 ```
-uint64 projectId, uint64 fromTimestamp, uint64 toTimestamp, uint256 energyWh, string method
+uint64 projectId, uint32 readingCount, uint32 readingIntervalMinutes, uint256[] readings, uint64 fromTimestamp, string method, string metadataURI
 ```
 
 - `projectId`: Identifier for the energy project
-- `fromTimestamp` / `toTimestamp`: Reporting period (flexible: hourly, daily, monthly, custom)
-- `energyWh`: Energy generated in watt-hours (uint256 for precision, use Wh not kWh to avoid floats)
+- `readings`: per-interval energy in Wh; `readingCount` must equal `readings.length`
+- `fromTimestamp`: start (Unix seconds, UTC); the resolver derives the exclusive end `toTimestamp = fromTimestamp + readingCount * readingIntervalMinutes * 60` and `energyWh = sum(readings)`
 - `method`: Data collection method (`"manual"`, `"iot"`, `"estimated"`, etc.)
+- `metadataURI`: optional evidence URI (`""` for none)
 
 Batch reporting is supported via EAS's `multiAttest()` for submitting multiple periods at once.
 
@@ -55,9 +54,9 @@ Batch reporting is supported via EAS's `multiAttest()` for submitting multiple p
 
 - **Access control**: Maintain a whitelist of authorized attesters (IoT devices, auditors, project operators)
 - **Project registry**: Track registered projects with metadata
-- **Data validation**: Reject invalid attestations (zero energy, `toTimestamp <= fromTimestamp`, unregistered projects)
-- **State aggregation**: Track total attested energy per project
-- **Revocation support**: Enable corrections/invalidations via EAS's built-in revocation
+- **Data validation**: Reject invalid attestations (empty method, zero reading count/interval, length mismatch, unregistered projects); zero energy is valid
+- **State aggregation**: The registry tracks totals per project and per watcher (no protocol-wide total on-chain)
+- **Corrections**: Via replacement (new attestation with `refUID`); direct revocation is blocked unless the attestation was already replaced
 
 ### Key EAS Patterns to Follow
 
@@ -91,7 +90,10 @@ contract EnergyAttestationResolver is SchemaResolver {
 
 ```
 contracts/
-  EnergyAttestationResolver.sol   # Custom resolver with whitelist + validation + state
+  EnergyAttestationResolver.sol   # Resolver: whitelist checks + validation (immutable)
+  EnergyRegistry.sol              # UUPS state contract (v2)
+  IEnergyRegistry.sol             # Interface used by the resolver
+  test/EnergyRegistryV1.sol       # TEST-ONLY copy of the v1 implementation (upgrade baseline)
 scripts/
   deploy.ts                       # Deploy resolver contract
   register-schema.ts              # Register schema on EAS SchemaRegistry
@@ -112,7 +114,7 @@ hardhat.config.ts
 
 - Inherit and reuse EAS functionality -- don't reinvent what EAS provides
 - Use Wh (watt-hours) as uint256 instead of kWh floats for on-chain precision
-- Attestations are immutable -- corrections are done by revoking and re-attesting
+- Attestations are immutable -- corrections are done by replacement (`refUID`), never by direct revocation
 - Keep the resolver focused: access control, validation, state. Everything else stays in EAS
 - Schema is registered once per network; the schema UID is deterministic
 - Use `multiAttest()` for batch submissions (e.g., hourly readings for a full day)
