@@ -12,6 +12,7 @@ import type { NetworkConnection } from "hardhat/types/network.js";
 import { upgrades } from "@openzeppelin/hardhat-upgrades";
 import { attest, attestRequest, deployStack, upgradeToV2, type Stack } from "./helpers.js";
 import { getStorageLayout, mappingSlot, normalizeTypeLabel, slotOf } from "./storageLayout.js";
+import { uidRuleViolations } from "./uidRule.js";
 
 const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 // The v2 constructor is the v1 one (Ownable(address(1)) + _disableInitializers()); the proxy's
@@ -20,41 +21,6 @@ const UPGRADE_OPTS = { kind: "uups" as const, unsafeAllow: ["constructor" as con
 
 const ADDRS_TO_PROBE = 10;
 
-/**
- * Executable form of the off-chain UID rule documented in docs/UPGRADE-v2.md ("For indexers") and the README:
- * every UID may be introduced exactly once, either as `uid` of an EnergyAttested or as `newUid` of an
- * EnergyReplaced; a UID that appears again as `uid` or `newUid` after it was already seen in any role (uid,
- * oldUid, newUid) is a violation; `oldUid` must be a previously introduced UID not already used as `oldUid`.
- * Replays every EnergyAttested / EnergyReplaced log of the registry proxy in order; returns the violations.
- */
-async function uidRuleViolations(registry: Stack["registry"]): Promise<string[]> {
-  const attested = await registry.queryFilter(registry.filters.EnergyAttested(), 0);
-  const replaced = await registry.queryFilter(registry.filters.EnergyReplaced(), 0);
-  const logs = [...attested, ...replaced].sort((a, b) => a.blockNumber - b.blockNumber || a.index - b.index);
-  const seen = new Set<string>();
-  const introduced = new Set<string>();
-  const usedAsOld = new Set<string>();
-  const violations: string[] = [];
-  const introduce = (uid: string, role: string) => {
-    if (seen.has(uid)) violations.push(`${role} ${uid} was already seen`);
-    seen.add(uid);
-    introduced.add(uid);
-  };
-  for (const log of logs) {
-    const parsed = registry.interface.parseLog(log)!;
-    if (parsed.name === "EnergyAttested") {
-      introduce(parsed.args.uid as string, "uid");
-    } else {
-      const oldUid = parsed.args.oldUid as string;
-      if (!introduced.has(oldUid)) violations.push(`oldUid ${oldUid} was never introduced`);
-      if (usedAsOld.has(oldUid)) violations.push(`oldUid ${oldUid} was already used as oldUid`);
-      usedAsOld.add(oldUid);
-      seen.add(oldUid);
-      introduce(parsed.args.newUid as string, "newUid");
-    }
-  }
-  return violations;
-}
 const ENERGY_TYPES_TO_PROBE = 20;
 
 interface Legacy {
@@ -529,7 +495,7 @@ describe("Registry upgrade v1 -> v2", function () {
       const { registry, attester } = l.stack;
       const r = registry.connect(l.directResolver);
       // uidB replaced uidA in v1 (project 1 [1000,1060)); it appeared only as newUid of an EnergyReplaced.
-      // Its first EnergyAttested below is therefore not a "second EnergyAttested", but the rule still flags it.
+      // Its first appearance as `uid` below is a reuse of an already seen UID, which the rule flags.
       expect(await uidRuleViolations(registry)).to.deep.equal([]);
       await r.recordAttestation(l.uidB, 1, 1240, 1300, 3n, attester.address, "", []);
       expect(await uidRuleViolations(registry)).to.deep.equal([`uid ${l.uidB} was already seen`]);
@@ -573,6 +539,95 @@ describe("Registry upgrade v1 -> v2", function () {
       // Pending contract owner from v1 can still accept
       await registry.connect(signers[11]).acceptOwnership();
       expect(await registry.owner()).to.equal(signers[11].address);
+    });
+  });
+
+  describe("off-chain UID rule (test/uidRule.ts) on v1-era histories", function () {
+    // Histories a directly authorized resolver could write under v1 (no UID or zero-UID checks there).
+    // Each case asserts the exact violation list, so dropping any clause of the rule changes it.
+    async function v1Fixture(connection: NetworkConnection) {
+      const stack = await deployStack(connection, "EnergyRegistryV1");
+      const { registry, watcherOwner, signers } = stack;
+      await registry.connect(watcherOwner).registerWatcher("W");
+      await registry.connect(watcherOwner).registerProject(1, "P", 1);
+      await registry.authorizeResolver(signers[9].address);
+      return { stack, r: registry.connect(signers[9]), attester: stack.attester.address };
+    }
+
+    it("flags a never-introduced (zero) oldUid and a later reuse of a UID first seen only as oldUid", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const { stack, r, attester } = await networkHelpers.loadFixture(v1Fixture);
+      const n = keccakId("N");
+      // v1 accepts oldUid = 0 on a never-attested period (its period map reads 0)
+      await r.recordReplacement(ZeroHash, n, 1, 2000, 2060, 0n, 7n, attester, "", []);
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal([
+        "oldUid is bytes32(0)",
+        `oldUid ${ZeroHash} was never introduced`,
+      ]);
+      // Replacing N with 0 reuses 0, which was seen as oldUid
+      await r.recordReplacement(n, ZeroHash, 1, 2000, 2060, 7n, 0n, attester, "", []);
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal([
+        "oldUid is bytes32(0)",
+        `oldUid ${ZeroHash} was never introduced`,
+        "newUid is bytes32(0)",
+        `newUid ${ZeroHash} was already seen`,
+      ]);
+    });
+
+    it("flags both steps of replacing A with 0x0 and then fabricating a unit from 0x0", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const { stack, r, attester } = await networkHelpers.loadFixture(v1Fixture);
+      const a = keccakId("A");
+      const n = keccakId("N");
+      await r.recordAttestation(a, 1, 1000, 1060, 5n, attester, "", []);
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal([]);
+      await r.recordReplacement(a, ZeroHash, 1, 1000, 1060, 5n, 0n, attester, "", []);
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal(["newUid is bytes32(0)"]);
+      await r.recordReplacement(ZeroHash, n, 1, 1000, 1060, 0n, 7n, attester, "", []);
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal([
+        "newUid is bytes32(0)",
+        "oldUid is bytes32(0)",
+        `oldUid ${ZeroHash} was never introduced`,
+      ]);
+    });
+
+    it("flags a non-zero oldUid used twice (v1: A recorded at two periods, first replaced with 0x0)", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const { stack, r, attester } = await networkHelpers.loadFixture(v1Fixture);
+      const a = keccakId("A");
+      const c = keccakId("C");
+      await r.recordAttestation(a, 1, 1000, 1060, 5n, attester, "", []);
+      await r.recordAttestation(a, 1, 1060, 1120, 6n, attester, "", []);
+      // Replacing with 0x0 leaves _replacedBy[A] = 0, so v1 lets A be an oldUid again on its second period
+      await r.recordReplacement(a, ZeroHash, 1, 1000, 1060, 5n, 0n, attester, "", []);
+      await r.recordReplacement(a, c, 1, 1060, 1120, 6n, 1n, attester, "", []);
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal([
+        `uid ${a} was already seen`,
+        "newUid is bytes32(0)",
+        `oldUid ${a} was already used as oldUid`,
+      ]);
+    });
+
+    it("orders events by (blockNumber, logIndex): two writes in the same block", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const { stack, r, attester } = await networkHelpers.loadFixture(v1Fixture);
+      const provider = stack.registry.runner!.provider!;
+      const a = keccakId("A");
+      const n = keccakId("N");
+      await r.recordAttestation(a, 1, 1000, 1060, 5n, attester, "", []);
+      // Same block: first replace A with N, then record N as the next period (v1 accepts both)
+      await (provider as unknown as { send: (m: string, p: unknown[]) => Promise<unknown> }).send("evm_setAutomine", [false]);
+      try {
+        const tx1 = await r.recordReplacement(a, n, 1, 1000, 1060, 5n, 6n, attester, "", [], { gasLimit: 1_000_000n });
+        const tx2 = await r.recordAttestation(n, 1, 1060, 1120, 7n, attester, "", [], { gasLimit: 1_000_000n });
+        await (provider as unknown as { send: (m: string, p: unknown[]) => Promise<unknown> }).send("evm_mine", []);
+        const [rc1, rc2] = [await tx1.wait(), await tx2.wait()];
+        expect(rc1!.blockNumber).to.equal(rc2!.blockNumber);
+      } finally {
+        await (provider as unknown as { send: (m: string, p: unknown[]) => Promise<unknown> }).send("evm_setAutomine", [true]);
+      }
+      // In chain order N is introduced as newUid, then reused as uid (not the other way round)
+      expect(await uidRuleViolations(stack.registry)).to.deep.equal([`uid ${n} was already seen`]);
     });
   });
 });
