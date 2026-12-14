@@ -4,24 +4,51 @@
 //
 // Modes:
 //   1. Fork (recommended before the real upgrade): FORK_URL is an RPC URL of the target chain. The
-//      live chain is forked in memory (read-only RPC access), the owner is impersonated locally and
-//      the upgrade + post-upgrade checks run on the fork only.
+//      live chain is forked in memory (read-only RPC access), the owner and a throwaway test account
+//      are impersonated locally, and everything below runs on the fork only.
 //        FORK_URL=https://polygon-bor-rpc.publicnode.com \
 //        REGISTRY_ADDRESS=0xA5B5f895091d79d1f099531cDB8cb896F17ec4C1 \
 //        NEW_IMPLEMENTATION=0x...   # optional: the deployed v2 implementation to check and use
 //        npx hardhat run scripts/upgrade-registry-dry-run.ts
 //      Without NEW_IMPLEMENTATION, a v2 implementation is deployed on the fork only and the calldata
 //      printed for it is illustrative (its address will differ from the real deployment).
-//   2. Local demo (no FORK_URL): deploys the v1 baseline (test fixture) behind a proxy on the
-//      in-process network, adds some state, then runs the same flow.
+//      The resolver, EAS and schema UID come from deployment-addresses.json for the forked chain
+//      (Polygon 137, Celo 42220, Amoy 80002); override with RESOLVER_ADDRESS, EAS_ADDRESS, SCHEMA_UID.
+//      Optional KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid adds the v1-lookup checks
+//      for a real attestation recorded on the live chain.
+//   2. Local demo (no FORK_URL): deploys EAS, the v1 baseline (test fixture) behind a proxy and the
+//      resolver on the in-process network, then runs the same flow.
+//
+// Flow: before the upgrade, a throwaway watcher/project is created and one attestation is submitted
+// through EAS under v1 (the "known v1 attestation"); then the upgrade runs, the read-only checks run,
+// and finally an end-to-end new attestation and a replacement of the v1 attestation go through EAS
+// under v2.
 //
 // Do not pass --network: the script always runs on the in-process "default" network.
 import hre from "hardhat";
-import { getAddress, keccak256, toBeHex, type Contract } from "ethers";
+import { AbiCoder, Wallet, getAddress, toBeHex, type Contract } from "ethers";
+import { readFileSync } from "node:fs";
 import type { NetworkConnection } from "hardhat/types/network";
 
 const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const MAX_IDS_TO_COMPARE = 200n;
+const SCHEMA =
+  "uint64 projectId, uint32 readingCount, uint32 readingIntervalMinutes, uint256[] readings, uint64 fromTimestamp, string method, string metadataURI";
+const NETWORK_BY_CHAIN_ID: Record<string, string> = { "137": "polygon", "42220": "celo", "80002": "amoy" };
+
+interface Stack {
+  proxy: string;
+  resolver: string;
+  eas: string;
+  schemaUID: string;
+}
+
+function encodeReport(projectId: bigint, fromTimestamp: bigint, readings: bigint[], intervalMinutes: number): string {
+  return AbiCoder.defaultAbiCoder().encode(
+    ["uint64", "uint32", "uint32", "uint256[]", "uint64", "string", "string"],
+    [projectId, readings.length, intervalMinutes, readings, fromTimestamp, "dry-run", ""]
+  );
+}
 
 function slotToAddress(word: string): string {
   return getAddress("0x" + word.slice(-40));
@@ -66,22 +93,74 @@ async function viewSnapshot(registry: Contract): Promise<string> {
   return JSON.stringify(out, (_, v) => (typeof v === "bigint" ? v.toString() : v));
 }
 
-async function setUpLocalDemo(connection: NetworkConnection): Promise<string> {
+async function setUpLocalDemo(connection: NetworkConnection): Promise<Stack> {
   // Local test accounts of the in-process network only (public Hardhat test keys, never real funds).
   const { ethers } = connection;
-  const [deployer, watcher] = await ethers.getSigners();
+  const [deployer] = await ethers.getSigners();
+  const schemaRegistry = await (await ethers.getContractFactory("SchemaRegistry")).deploy();
+  const eas = await (await ethers.getContractFactory("EAS")).deploy(await schemaRegistry.getAddress());
   const V1 = await ethers.getContractFactory("EnergyRegistryV1");
   const v1 = await V1.deploy();
   const proxy = await (await ethers.getContractFactory("ERC1967Proxy")).deploy(
     await v1.getAddress(),
     V1.interface.encodeFunctionData("initialize", [deployer.address])
   );
-  const registry = await ethers.getContractAt("EnergyRegistryV1", await proxy.getAddress());
-  await registry.connect(watcher).registerWatcher("Demo watcher");
-  await registry.connect(watcher).registerProject(1, "Demo project", 1);
-  await registry.authorizeResolver(deployer.address);
-  await registry.recordAttestation(keccak256("0x01"), 1, 1_704_067_200, 1_704_153_600, 12_345n, watcher.address, "", [12_345n]);
-  return proxy.getAddress();
+  const proxyAddress = await proxy.getAddress();
+  const resolver = await (await ethers.getContractFactory("EnergyAttestationResolver")).deploy(await eas.getAddress(), proxyAddress);
+  const registry = await ethers.getContractAt("EnergyRegistryV1", proxyAddress);
+  await registry.authorizeResolver(await resolver.getAddress());
+  const schemaUID = await schemaRegistry.register.staticCall(SCHEMA, await resolver.getAddress(), true);
+  await schemaRegistry.register(SCHEMA, await resolver.getAddress(), true);
+  return { proxy: proxyAddress, resolver: await resolver.getAddress(), eas: await eas.getAddress(), schemaUID };
+}
+
+function forkStack(chainId: bigint): Stack {
+  const proxy = process.env.REGISTRY_ADDRESS;
+  if (!proxy) throw new Error("Set REGISTRY_ADDRESS (the registry proxy) when FORK_URL is set.");
+  const name = NETWORK_BY_CHAIN_ID[chainId.toString()];
+  const known = name
+    ? (JSON.parse(readFileSync("deployment-addresses.json", "utf8")) as Record<string, Record<string, string>>)[name] ?? {}
+    : {};
+  const resolver = process.env.RESOLVER_ADDRESS ?? known.resolver;
+  const eas = process.env.EAS_ADDRESS ?? known.eas;
+  const schemaUID = process.env.SCHEMA_UID ?? known.schemaUID;
+  if (!resolver || !eas || !schemaUID) {
+    throw new Error(`Chain ${chainId} is not in deployment-addresses.json: set RESOLVER_ADDRESS, EAS_ADDRESS and SCHEMA_UID.`);
+  }
+  return { proxy, resolver, eas, schemaUID };
+}
+
+/** Submits one attestation through EAS from the impersonated test account and returns its UID. */
+async function attestThroughEas(
+  connection: NetworkConnection,
+  stack: Stack,
+  from: string,
+  projectId: bigint,
+  fromTimestamp: bigint,
+  readings: bigint[],
+  refUID: string
+): Promise<string> {
+  const { ethers } = connection;
+  const eas = await ethers.getContractAt("EAS", stack.eas);
+  const signer = await ethers.getSigner(from);
+  const request = {
+    schema: stack.schemaUID,
+    data: {
+      recipient: ethers.ZeroAddress,
+      expirationTime: 0n,
+      revocable: true,
+      refUID,
+      data: encodeReport(projectId, fromTimestamp, readings, 60),
+      value: 0n,
+    },
+  };
+  const receipt = await (await eas.connect(signer).attest(request)).wait();
+  for (const log of receipt!.logs) {
+    if (log.address.toLowerCase() !== stack.eas.toLowerCase()) continue;
+    const parsed = eas.interface.parseLog(log);
+    if (parsed?.name === "Attested") return parsed.args.uid as string;
+  }
+  throw new Error("Attested event not found");
 }
 
 async function main() {
@@ -95,11 +174,13 @@ async function main() {
   // ship for Polygon/Celo; mining one local block makes every later call run on local blocks.
   if (forkUrl) await networkHelpers.mine();
 
-  const proxyAddress = forkUrl ? process.env.REGISTRY_ADDRESS : await setUpLocalDemo(connection);
-  if (!proxyAddress) throw new Error("Set REGISTRY_ADDRESS (the registry proxy) when FORK_URL is set.");
   const chainId = (await provider.getNetwork()).chainId;
+  const stack = forkUrl ? forkStack(chainId) : await setUpLocalDemo(connection);
+  const proxyAddress = stack.proxy;
   console.log(`Mode            : ${forkUrl ? "fork of chain " + chainId + " (in memory)" : "local demo (in-process network)"}`);
   console.log(`Registry proxy  : ${getAddress(proxyAddress)}`);
+  console.log(`Resolver / EAS  : ${getAddress(stack.resolver)} / ${getAddress(stack.eas)}`);
+  console.log(`Schema UID      : ${stack.schemaUID}`);
 
   const registry = await ethers.getContractAt("EnergyRegistry", proxyAddress);
   const owner: string = await registry.owner();
@@ -136,7 +217,24 @@ async function main() {
   console.log(`Function        : upgradeToAndCall(address newImplementation, bytes data) with data = 0x`);
   console.log(`Selector        : ${data.slice(0, 10)}`);
 
-  // Simulate on the in-memory network: impersonate the owner (no key involved) and execute.
+  // Known v1 attestation, created on the in-memory network before the upgrade: a throwaway account
+  // (impersonated, no key) registers a watcher and a project and attests once through EAS under v1.
+  const tester = Wallet.createRandom().address;
+  await networkHelpers.impersonateAccount(tester);
+  await networkHelpers.setBalance(tester, 10n ** 20n);
+  const testerSigner = await ethers.getSigner(tester);
+  const testWatcher: bigint = await registry.getNextWatcherId();
+  const testProject: bigint = await registry.getNextProjectId();
+  await (await registry.connect(testerSigner).registerWatcher("Dry-run watcher")).wait();
+  await (await registry.connect(testerSigner).registerProject(testWatcher, "Dry-run project", 1)).wait();
+  await (await registry.connect(testerSigner).addAttester(testProject, tester)).wait();
+  const latest = BigInt((await provider.getBlock("latest"))!.timestamp);
+  const v1From = latest - (latest % 3600n) - 2n * 3600n;
+  const v1To = v1From + 3600n;
+  const v1Uid = await attestThroughEas(connection, stack, tester, testProject, v1From, [1_000n], ethers.ZeroHash);
+  console.log(`\nKnown v1 attestation (simulation): project ${testProject} [${v1From}, ${v1To}) 1000 Wh, uid ${v1Uid}`);
+
+  // Simulate the upgrade: impersonate the owner (no key involved) and execute.
   const before = await viewSnapshot(registry as unknown as Contract);
   await networkHelpers.impersonateAccount(owner);
   await networkHelpers.setBalance(owner, 10n ** 20n);
@@ -144,19 +242,54 @@ async function main() {
   const receipt = await (await ownerSigner.sendTransaction({ to: proxyAddress, data })).wait();
   console.log(`\nSimulated upgrade: status ${receipt!.status}, gas ${receipt!.gasUsed}`);
 
-  // Post-upgrade checklist (all read-only calls; the same calls apply on the real chain).
+  // Post-upgrade checklist: read-only calls (section 4 of docs/UPGRADE-v2.md); the same calls apply
+  // on the real chain.
   const after = await viewSnapshot(registry as unknown as Contract);
   const implAfter = slotToAddress(await provider.getStorage(proxyAddress, IMPLEMENTATION_SLOT));
+  const nextProject: bigint = await registry.getNextProjectId();
+  let contextMatches = true;
+  for (let p = 1n; p < nextProject && p <= MAX_IDS_TO_COMPARE; p++) {
+    const project = await registry.getProject(p);
+    const [registered, watcherId, energyType] = await registry.getProjectContext(p);
+    contextMatches &&= registered === project.registered && watcherId === project.watcherId && energyType === project.energyType;
+  }
   const checks: Array<[string, boolean]> = [
     ["implementation slot = new implementation", implAfter === newImpl],
     ["owner unchanged", (await registry.owner()) === owner],
-    ["all watcher/project/energy-type views unchanged", before === after],
+    ["all watcher/project/energy-type views unchanged (incl. pendingOwner, energy type admin)", before === after],
+    ["isAuthorizedResolver(resolver) = true", (await registry.isAuthorizedResolver(stack.resolver)) === true],
+    ["known v1 attestation: getAttestedPeriodUID(project, from, to) = uid", (await registry.getAttestedPeriodUID(testProject, v1From, v1To)) === v1Uid],
+    ["known v1 attestation: hasAttestationRecord(uid) = false", (await registry.hasAttestationRecord(v1Uid)) === false],
+    ["getProjectContext(p) matches getProject(p) for every project", contextMatches],
     ["isWatcherSuspended(1) = false", (await registry.isWatcherSuspended(1)) === false],
     ["getPendingEnergyTypeAdmin() = 0x0", (await registry.getPendingEnergyTypeAdmin()) === ethers.ZeroAddress],
     ["getPendingWatcherOwner(1) = 0x0", (await registry.getPendingWatcherOwner(1)) === ethers.ZeroAddress],
-    ["hasAttestationRecord(0x0) = false (new v2 view reachable)", (await registry.hasAttestationRecord(toBeHex(0, 32))) === false],
+    ["hasAttestationRecord(0x0) = false", (await registry.hasAttestationRecord(toBeHex(0, 32))) === false],
     ["UPGRADE_INTERFACE_VERSION() = 5.0.0", (await registry.UPGRADE_INTERFACE_VERSION()) === "5.0.0"],
   ];
+  const knownReal = process.env.KNOWN_ATTESTATION;
+  if (knownReal) {
+    const [p, f, t, uid] = knownReal.split(",").map((x) => x.trim());
+    checks.push(
+      [`KNOWN_ATTESTATION: getAttestedPeriodUID(${p}, ${f}, ${t}) = ${uid}`, (await registry.getAttestedPeriodUID(p, f, t)) === uid],
+      ["KNOWN_ATTESTATION: hasAttestationRecord(uid) = false", (await registry.hasAttestationRecord(uid)) === false]
+    );
+  }
+
+  // End to end through EAS under v2 (simulation only): a new attestation, then a replacement of the
+  // v1 attestation. Not part of the read-only checklist on the real chain.
+  const v2Uid = await attestThroughEas(connection, stack, tester, testProject, v1To, [2_000n], ethers.ZeroHash);
+  const [v2RecordTo, v2RecordWh] = await registry.getAttestationRecord(v2Uid);
+  const replUid = await attestThroughEas(connection, stack, tester, testProject, v1From, [1_500n], v1Uid);
+  const [replTo, replWh] = await registry.getAttestationRecord(replUid);
+  checks.push(
+    ["e2e: new attestation through EAS stores its record (to, 2000 Wh)", v2RecordTo === v1To + 3600n && v2RecordWh === 2_000n],
+    ["e2e: replacing the v1 attestation through EAS re-points the period and stores (to, 1500 Wh)", (await registry.getAttestedPeriodUID(testProject, v1From, v1To)) === replUid && replTo === v1To && replWh === 1_500n],
+    ["e2e: getReplacementUID(v1 uid) = replacement uid", (await registry.getReplacementUID(v1Uid)) === replUid],
+    ["e2e: project total = 1500 + 2000 Wh", (await registry.getTotalGeneratedEnergy(testProject)) === 3_500n],
+    ["e2e: project chain tip = end of the v2 attestation", (await registry.getProjectLastTimestamp(testProject)) === v1To + 3600n]
+  );
+
   console.log("\n=== Post-upgrade checks (simulation) ===");
   for (const [label, ok] of checks) {
     console.log(`  [${ok ? "ok" : "FAIL"}] ${label}`);
