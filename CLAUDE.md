@@ -115,6 +115,7 @@ hardhat.config.ts
 - Inherit and reuse EAS functionality -- don't reinvent what EAS provides
 - Use Wh (watt-hours) as uint256 instead of kWh floats for on-chain precision
 - Attestations are immutable -- corrections are done by replacement (`refUID`), never by direct revocation
-- Keep the resolver focused: access control, validation, state. Everything else stays in EAS
+- Keep the resolver focused: attester access control and data validation. All state lives in the registry; everything else stays in EAS
+- The registry owner is fully trusted: through an upgrade or a directly authorized resolver (`authorizeResolver` + direct `recordAttestation`/`recordReplacement` calls) it can change any watcher's data. Watchers are isolated from each other, not from the owner. Never document otherwise
 - Schema is registered once per network; the schema UID is deterministic
-- Use `multiAttest()` for batch submissions (e.g., hourly readings for a full day)
+- Use `multiAttest()` for batch submissions (several consecutive periods in one transaction)

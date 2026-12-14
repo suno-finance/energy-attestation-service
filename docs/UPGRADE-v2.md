@@ -34,6 +34,14 @@ Totals above `type(uint192).max` revert with `EnergyValueTooLarge(energyWh)`.
   attestations), otherwise `PeriodStartAlreadyAttested(projectId, from)`.
 - `getAttestedPeriodUID(projectId, from, to)` works for v1 and v2 attestations and never returns a replaced UID.
 
+**Record write guards.** Before writing a record (new attestation or replacement) the registry rejects:
+`toTimestamp <= fromTimestamp` (`InvalidPeriod(from, to)`: a record with `toTimestamp = 0` would be invisible,
+because a non-zero `toTimestamp` marks presence), a zero new UID (`ZeroAttestationUid()`: the zero UID marks a free
+period start) and a new UID that already has a record (`AttestationRecordExists(uid)`, UID reuse). The current
+resolver never triggers them (it rejects empty periods itself with `InvalidTimestamps()`, and EAS UIDs are unique);
+they protect the registry from a non-standard or directly authorized resolver. UIDs recorded by v1 have no record,
+so reusing a v1 UID is not detected.
+
 **Replacements.** The old UID must be the current attestation of exactly `(projectId, from, to)`, otherwise
 `AttestationNotFound(oldUid)` (a zero `oldUid` is also rejected; v1 accepted it from a resolver on a free
 period). The accumulators subtract the **stored** `energyWh` of the old UID. For attestations recorded by v1
@@ -45,7 +53,7 @@ is always the value actually subtracted. The new UID gets its record. `Attestati
 
 `recordAttestation` and `recordReplacement` revert with `ProjectNotRegistered(projectId)` for unknown or
 deregistered projects (the resolver already checked this; the registry now enforces it too). The check reads
-the same storage slot as the `watcherId`/`energyType` reads, so it costs about 100 gas.
+the same storage slot as the `watcherId`/`energyType` reads, so it costs about 100 gas (see [gas](#gas)).
 
 New view (also in `IEnergyRegistry`, for future resolvers): `getProjectContext(projectId) → (registered, watcherId, energyType)`.
 
@@ -68,6 +76,11 @@ that relied on one-step transfers must add the accept call.
 (`EnergyTypeAlreadyRegistered(id)`); to rename a type, remove it and register it again. `initialize()`
 (types 1–13) is unaffected and is not called again by the upgrade.
 
+**Warning:** projects store only the numeric `energyType`. Removing an id and registering it again under a
+different meaning silently changes what every existing project of that id means (and how indexers label its
+energy). Re-register an id only to fix its spelling; never reuse an id for a different energy source — register
+a new id instead.
+
 ### Watcher suspension (registry owner only)
 
 `suspendWatcher(watcherId, reason)` / `unsuspendWatcher(watcherId)` emit `WatcherSuspended(watcherId, reason)` /
@@ -80,9 +93,21 @@ suspending a suspended watcher reverts with `WatcherIsSuspended`, unsuspending a
 - While suspended: `recordAttestation` reverts (`WatcherIsSuspended(watcherId)`), `registerProject` reverts,
   `transferProject` from **or** to the watcher reverts (otherwise its totals could be moved into a fresh watcher).
 - While suspended, `recordReplacement` is **allowed**, so the watcher can correct its numbers; the owner
-  unsuspends after verifying. Attester management, project metadata, deregistration and ownership proposals
+  unsuspends after verifying. Consequently the suspended watcher's per-project and per-watcher totals **can still
+  change** during the suspension (through replacements); they stay excluded from any global figure an indexer
+  computes for suspended watchers. Attester management, project metadata, deregistration and ownership proposals
   also stay allowed. Suspension belongs to the watcher, not to its owner address.
 - Cost: one cold `SLOAD` of a new slot on every new attestation (2,100 gas, measured from the opcode trace).
+
+### Trust model (unchanged by v2)
+
+The registry owner is fully trusted. Besides suspension it can **upgrade the implementation** (a new
+implementation can rewrite any storage) and **authorize any address as a resolver**, which can then call
+`recordAttestation` / `recordReplacement` directly — without EAS and without the resolver's checks — and so append
+or replace attestations of any project and move its totals. Watchers are isolated from each other, not from the
+owner; every such write is visible on-chain as an event, but nothing prevents it. Recommendation: make the registry
+owner a multisig (e.g. a Gnosis Safe) behind a timelock (e.g. OpenZeppelin `TimelockController`), so upgrades and
+resolver authorizations are announced and reviewable before they execute.
 
 ### Removed
 
@@ -94,6 +119,32 @@ Every v1 external function signature and return type, every v1 event signature (
 `EnergyRevoked`) and every v1 custom error are kept; `recordAttestation` and `recordReplacement` (including
 its `oldEnergyWh` parameter) keep their exact signatures, so the deployed resolver keeps working.
 `test/EnergyRegistryV2.test.ts` checks the v1 ABI is a subset of v2.
+
+<a id="gas"></a>
+### Gas (measured, `test/Gas.test.ts`)
+
+End to end through the real EAS contracts (`EAS.attest` → resolver → registry), v1 implementation vs v2:
+
+| Scenario | Readings | v1 | v2 | Delta |
+| --- | --- | --- | --- | --- |
+| First attestation of a project | 1 | 564,984 | 567,619 | +2,635 |
+| New attestation (subsequent) | 1 | 513,740 | 516,375 | +2,635 |
+| Replacement | 1 | 564,917 | 585,105 | +20,188 |
+| First attestation of a project | 31 | 1,252,873 | 1,255,508 | +2,635 |
+| New attestation (subsequent) | 31 | 1,201,617 | 1,204,252 | +2,635 |
+| Replacement | 31 | 1,325,435 | 1,345,624 | +20,189 |
+
+Where the net deltas come from:
+
+- **New attestation, about +2.6k.** The record write (one cold `SSTORE`, 22,100) replaces v1's period-map read
+  and write (2,100 + 20,000), so the storage swap itself is neutral. The rest is the suspension check (one cold
+  `SLOAD`, 2,100, measured from the opcode trace), the registered-project guard (about 100: same slot as the
+  project's other fields) and the uint192 bound plus the record write guards (about 150 for the three together:
+  the UID-reuse check reads the slot that is written next, so the cold-access surcharge only moves from the
+  `SSTORE` to the `SLOAD`).
+- **Replacement, about +20k.** The new UID's record goes to a fresh slot (22,100) and the old record is read
+  (2,100), while v1 only rewrote an existing period-map slot. About +1.2% on a real Polygon replacement
+  (1,719,855 gas).
 
 ## 2. Storage layout
 
@@ -133,8 +184,14 @@ The upgrade is a single call on the **proxy** from the registry owner:
 
    The script checks the implementation has code, returns the UUPS `proxiableUUID`, and runs the same
    runtime bytecode as `contracts/EnergyRegistry.sol` in this tree (immutables and metadata hash masked);
-   prints the transaction (`chainId`, `to` = proxy, `value` = 0, `data`, `operation` = 0 / CALL); then
-   impersonates the owner on the fork, executes the upgrade and runs the post-upgrade checks below.
+   prints the transaction (`chainId`, `to` = proxy, `value` = 0, `data`, `operation` = 0 / CALL). Then, on the
+   fork only: a throwaway impersonated account registers a watcher and a project and submits one attestation
+   through EAS **under v1** (the known v1 attestation); the owner is impersonated and the upgrade executes; every
+   check of section 4 runs; finally a new attestation and a replacement of the v1 attestation go **through EAS
+   under v2** and their records, totals and chain tip are checked. Any failed check exits with code 1.
+   The resolver, EAS and schema UID are read from `deployment-addresses.json` for Polygon (137), Celo (42220)
+   and Amoy (80002); override them with `RESOLVER_ADDRESS`, `EAS_ADDRESS`, `SCHEMA_UID`. Optional
+   `KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid` adds the v1-lookup checks for a real attestation.
    Without `FORK_URL` it runs a self-contained local demo; without `NEW_IMPLEMENTATION` it deploys an
    implementation on the fork only and the printed calldata is illustrative.
 3. **Send the transaction** from the owner: with an EOA, call `upgradeToAndCall(newImplementation, "0x")`
@@ -145,18 +202,24 @@ The upgrade is a single call on the **proxy** from the registry owner:
 
 ## 4. Post-upgrade verification (read-only)
 
+The dry-run script runs exactly these checks on the fork (the last item as its end-to-end step); on the real
+chain they are read-only calls, except the last one, which is the next regular attestation.
+
 - `eth_getStorageAt(proxy, 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)` = new implementation
   (an `Upgraded(address)` event was emitted by the proxy).
 - `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()` unchanged.
 - `getNextWatcherId()`, `getNextProjectId()` unchanged; for each watcher and project: `getWatcher`, `getProject`,
   `getWatcherProjects`, the four `getTotal*` accumulators, `getProjectLastTimestamp`, `getProjectMetadataURI` unchanged.
 - `isAuthorizedResolver(<resolver>)` = true.
-- For a known attestation `(projectId, from, to, uid)`: `getAttestedPeriodUID(projectId, from, to)` = `uid`,
+- For a known v1 attestation `(projectId, from, to, uid)`: `getAttestedPeriodUID(projectId, from, to)` = `uid`,
   `hasAttestationRecord(uid)` = false (v1 attestations have no record).
+- For every project: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
 - New views answer: `isWatcherSuspended(1)` = false, `getPendingWatcherOwner(1)` = `0x0`,
-  `getPendingEnergyTypeAdmin()` = `0x0`, `getProjectContext(<project>)` matches `getProject`.
+  `getPendingEnergyTypeAdmin()` = `0x0`, `hasAttestationRecord(0x0)` = false.
 - `UPGRADE_INTERFACE_VERSION()` = `"5.0.0"`.
-- The next attestation through EAS succeeds and `getAttestationRecord(newUid)` returns its `(toTimestamp, energyWh)`.
+- The next attestation through EAS succeeds and `getAttestationRecord(newUid)` returns its `(toTimestamp, energyWh)`
+  (the dry run also replaces the v1 attestation through EAS and checks `getAttestedPeriodUID`,
+  `getReplacementUID`, the project total and the chain tip).
 
 ## 5. Rollback notes
 
@@ -164,12 +227,23 @@ The upgrade is a single call on the **proxy** from the registry owner:
 - State written by v2 stays in storage after any later upgrade: per-UID records, suspension flags and pending
   proposals remain in slots 22–25. A v1 implementation ignores them, but **v1 does not know that v2 stopped writing
   the `[project][from][to]` map**: after attestations recorded by v2, a rollback to v1 would see those periods as
-  free in that map (`getAttestedPeriodUID` would return `bytes32(0)` for them; duplicates are still caught by the start map, as `PeriodStartAlreadyAttested`), and v1 replacements of v2 attestations would fail with `AttestationNotFound`. Prefer
+  free in that map (`getAttestedPeriodUID` would return `bytes32(0)` for them; duplicates are still caught by the start map, as `PeriodStartAlreadyAttested`), and v1 replacements of v2 attestations would fail with `AttestationNotFound`.
+- **Stale UIDs after a rollback.** When v2 replaces a v1 attestation it re-points only the start map; the v1 map
+  `[project][from][to]` keeps the old (replaced) UID, because v2 no longer writes it. After a rollback, v1's
+  `getAttestedPeriodUID(project, from, to)` reads that map and returns the **stale, replaced v1 UID** for every v1
+  attestation that was replaced under v2 (the start map and `getReplacementUID` still show the current one). Prefer
   rolling forward to a fixed implementation over rolling back to v1.
 - Never upgrade to an implementation whose storage layout was not checked against v2 (run the storage-layout
   test and `validateUpgrade` with v2 as the base).
 
-## 6. Off-chain consumers
+## 6. Development dependency
+
+The storage checks use `@openzeppelin/hardhat-upgrades` 4.1.0 (pinned, `devDependencies` only). It adds 71 packages
+(all dev-only) to `package-lock.json` (including the OpenZeppelin Defender SDK packages it depends on). It is a
+build/test tool only: it is not imported by any contract and has no effect on the compiled bytecode (the plugin
+only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips the extra fields from the ABI file).
+
+## 7. Off-chain consumers
 
 - **Subgraph**: new events `WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`,
   `EnergyTypeAdminTransferStarted`; `WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred` now fire on accept.

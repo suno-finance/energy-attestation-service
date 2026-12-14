@@ -159,7 +159,7 @@ The `energyType` is stored on the **project** (set once at registration, never c
 
 IDs 1–13 are pre-registered by `initialize()`. A dedicated **energy type admin** role (set to the initial owner in `initialize()`, transferable in two steps) can add or remove types without redeployment.
 
-- Add a type: `registry.registerEnergyType(id, name)` — energy type admin only. `id` must be 1–255 (`0` reverts with `InvalidEnergyType(0)`) and not currently registered (reverts with `EnergyTypeAlreadyRegistered(id)`; remove it first to rename)
+- Add a type: `registry.registerEnergyType(id, name)` — energy type admin only. `id` must be 1–255 (`0` reverts with `InvalidEnergyType(0)`) and not currently registered (reverts with `EnergyTypeAlreadyRegistered(id)`; remove it first to rename). **Warning:** projects store only the numeric `energyType`, so removing an id and registering it again under a different meaning silently changes what every existing project of that id means. Only re-register an id to fix its spelling (e.g. `h2_fuel_cell` for `hydrogen_fuel_cell`); never reuse an id for a different energy source — register a new id instead
 - Remove a type: `registry.removeEnergyType(id)` — energy type admin only. New projects can no longer use it; existing projects of that type keep it and keep attesting
 - Transfer the admin role: `registry.transferEnergyTypeAdmin(newAdmin)` (current admin; proposes, rejects `address(0)`), then `registry.acceptEnergyTypeAdmin()` from `newAdmin`. A new proposal overwrites the pending one; `getPendingEnergyTypeAdmin()` shows it
 
@@ -361,7 +361,7 @@ This covers the IoT failover case: add both the device wallet and a manual backu
 
 - Watcher A's attesters **cannot** attest to Watcher B's projects
 - Watcher A's owner **cannot** modify Watcher B's projects or attesters
-- The contract enforces this at the EVM level. The registry owner cannot modify any watcher's data; its only lever over a watcher is [suspension](#watcher-suspension), which blocks new attestations but never changes history
+- The contract enforces this between watchers at the EVM level. It does **not** protect watchers from the registry owner: see the [trust model](#trust-model) below
 
 **5. Energy accumulators**
 
@@ -393,17 +393,27 @@ The registry owner can `suspendWatcher(watcherId, reason)` and later `unsuspendW
 - new attestations for any of its projects revert with `WatcherIsSuspended(watcherId)`;
 - `registerProject` under it reverts;
 - `transferProject` from it or to it reverts (so its totals cannot be moved into a fresh watcher);
-- **replacements are still allowed**, so the watcher can correct its numbers; the owner unsuspends after verifying;
+- **replacements are still allowed**, so the watcher can correct its numbers; the owner unsuspends after verifying. This means a suspended watcher's per-project and per-watcher totals **can still change** (through replacements) while it is suspended; they stay excluded from any global figure an indexer computes;
 - attester management, project metadata, deregistration and ownership transfers stay available.
 
 Because there is no protocol-wide accumulator on-chain, "excluding" a suspended watcher from global figures is the indexers' job (the subgraph is expected to exclude suspended watchers).
+
+<a id="trust-model"></a>**10. Trust model (what the registry owner can do)**
+
+The registry owner is fully trusted. The ordinary owner functions (suspension, resolver authorization) never rewrite history by themselves, but the owner holds three powers that together can change **any** watcher's data:
+
+- **Upgrade the implementation** (UUPS `upgradeToAndCall`): a new implementation can read and write every storage slot, including attestation records, accumulators, watcher owners and attesters.
+- **Authorize any address as a resolver** (`authorizeResolver`): an authorized resolver can call `recordAttestation` and `recordReplacement` directly, without EAS and without the resolver's checks (attester authorization, reading counts, intervals). It can append attestations to any project or replace any current attestation, which moves that project's and its watcher's totals.
+- **Suspend watchers** (`suspendWatcher`): blocks new attestations and project moves; never changes history.
+
+Watchers are isolated from **each other**, not from the registry owner. Every write is an on-chain event, so a misuse is visible after the fact, but nothing in the contract prevents it. Recommendation for production: make the registry owner a multisig (e.g. a Gnosis Safe) behind a timelock (e.g. OpenZeppelin `TimelockController`), so upgrades and resolver authorizations are announced on-chain and can be reviewed before they execute. The resolver owner (pause only) and the energy type admin should also be multisigs.
 
 ### Role summary
 
 
 | Role                  | Who                                  | Can do                                                                              |
 | --------------------- | ------------------------------------ | ----------------------------------------------------------------------------------- |
-| **Registry owner**    | Initial owner set in `initialize()` (two-step transferable) | Authorize/deauthorize resolvers, upgrade the registry (UUPS), suspend/unsuspend watchers |
+| **Registry owner**    | Initial owner set in `initialize()` (two-step transferable) | Authorize/deauthorize resolvers, upgrade the registry (UUPS), suspend/unsuspend watchers. Fully trusted: through an upgrade or a directly authorized resolver it can change any watcher's data ([trust model](#trust-model)) |
 | **Resolver owner**    | Resolver deployer (two-step transferable) | Emergency pause/unpause of that resolver                                       |
 | **Energy type admin** | Initial registry owner (two-step transferable) | Register and remove generation energy types                                  |
 | **Watcher owner**     | Wallet that called `registerWatcher` | Register/deregister/transfer projects, manage attesters and metadata, propose a new watcher owner |
@@ -589,7 +599,7 @@ The contract treats `watcher.owner` as a plain address — it calls `msg.sender 
 
 - Call `transferWatcherOwnership(watcherId, safeAddress)` from the current EOA, then execute `acceptWatcherOwnership(watcherId)` as a Safe transaction. Control moves only when the Safe accepts
 
-> The registry owner should also be a multisig for the same reasons — it controls upgrades, resolver authorization and watcher suspension. The resolver owner controls the emergency pause.
+> The registry owner should also be a multisig, ideally behind a timelock — it controls upgrades, resolver authorization and watcher suspension, and through an upgrade or a directly authorized resolver it can change any watcher's data (see the [trust model](#trust-model)). The resolver owner controls the emergency pause.
 
 ---
 
@@ -655,7 +665,7 @@ Deployed **once per network**. Holds all watcher, project, attester, and energy 
 
 Deployed as a **UUPS upgradeable proxy** (EIP-1967): the proxy address never changes; the implementation behind it can be upgraded to fix bugs or add features while preserving all on-chain state.
 
-**Ownership:** registry owner (`Ownable2Step`, renounce disabled). Only the owner can authorize/deauthorize resolvers, upgrade the implementation and suspend/unsuspend watchers. Since v2 the registry itself also enforces that the project is registered and its watcher not suspended on every write.
+**Ownership:** registry owner (`Ownable2Step`, renounce disabled). Only the owner can authorize/deauthorize resolvers, upgrade the implementation and suspend/unsuspend watchers. Since v2 the registry itself enforces that the project is registered on every attestation and replacement, and that its watcher is not suspended on new attestations (and on `registerProject` / `transferProject`); replacements are allowed while suspended.
 
 ### `EnergyAttestationResolver.sol` — Replaceable Logic
 
@@ -810,6 +820,9 @@ Errors are reverted by the contracts. Integrations and off-chain tooling should 
 | `AttestationNotFound(uid)`                                      | Old UID is not the current attestation of exactly that period (or is `bytes32(0)`) |
 | `AttestationAlreadyReplaced(uid)`                               | Attestation was already replaced                                                   |
 | `EnergyValueTooLarge(energyWh)`                                 | v2: attestation or replacement total above `type(uint192).max` Wh                  |
+| `InvalidPeriod(fromTimestamp, toTimestamp)`                     | v2: `recordAttestation`/`recordReplacement` with `toTimestamp <= fromTimestamp` (only reachable from a non-standard resolver; the current resolver rejects it first with `InvalidTimestamps()`) |
+| `ZeroAttestationUid()`                                          | v2: `recordAttestation`/`recordReplacement` with a zero new UID (non-standard resolver only) |
+| `AttestationRecordExists(uid)`                                  | v2: the new UID already has a record (UID reuse by a non-standard resolver; EAS UIDs are unique) |
 | `WatcherIsSuspended(watcherId)`                                 | v2: new attestation, `registerProject` or `transferProject` involving a suspended watcher; `suspendWatcher` on a suspended watcher |
 | `WatcherNotSuspended(watcherId)`                                | v2: `unsuspendWatcher` on a watcher that is not suspended                          |
 | `ZeroAddress()`                                                 | v2: `transferWatcherOwnership` / `transferEnergyTypeAdmin` to `address(0)`         |
@@ -1562,7 +1575,7 @@ Quick lookup of available deployment and interaction scripts.
 | `scripts/attest.ts`          | Interactive — submit an energy attestation with guided prompts             |
 | `scripts/query-watcher.ts`   | Print a full energy summary for a watcher (totals + per-project breakdown) |
 | `scripts/seed.ts`            | Testnet demo data: one watcher, two projects, 10 days of hourly readings   |
-| `scripts/upgrade-registry-dry-run.ts` | Print the registry v2 `upgradeToAndCall` calldata and simulate it on a fork (no keys, nothing broadcast) |
+| `scripts/upgrade-registry-dry-run.ts` | Print the registry v2 `upgradeToAndCall` calldata and simulate it on a fork: post-upgrade checks plus an end-to-end attestation and replacement through EAS (no keys, nothing broadcast) |
 
 
 
@@ -1575,7 +1588,8 @@ Quick lookup of available deployment and interaction scripts.
 - **No direct revocation** — `EAS.revoke()` is blocked at the resolver level; corrections are only possible via the replacement mechanism, preserving sequential chain integrity
 - **Metadata URI** — only the watcher owner can update the metadata URI; use IPFS for immutable certificate snapshots
 - **Emergency pause** — call `pause()` on the resolver from the resolver owner wallet if a bug is discovered; all attestations and replacements through that resolver are blocked while paused
-- **Watcher suspension** — the registry owner can suspend a misbehaving watcher: new attestations, project registration and project transfers are blocked, replacements stay allowed, history is never altered
+- **Watcher suspension** — the registry owner can suspend a misbehaving watcher: new attestations, project registration and project transfers are blocked, replacements stay allowed, suspension itself never alters history (replacements can still change the suspended watcher's totals)
+- **Registry owner is fully trusted** — through an implementation upgrade or by authorizing an arbitrary address as a resolver (which can then call `recordAttestation` / `recordReplacement` directly), it can change any watcher's data; watchers are isolated from each other, not from the owner. Use a multisig behind a timelock for this role (see the [trust model](#trust-model))
 - **Registry address is permanent** — never redeploy the registry; all historical data, accumulators, and event history live behind its proxy. Its implementation can be upgraded (UUPS, owner only, storage-compatible) without moving any state
 - **Resolver is replaceable** — deploy a new resolver, authorize it, register a new schema, notify watchers of the new schema UID
 - **Contract ownership** — use `transferOwnership()` then `acceptOwnership()` (two-step via `Ownable2Step`) to hand off the registry owner role (upgrades, resolver authorization, suspension) or the resolver owner role (pause); `renounceOwnership` is permanently disabled on both contracts
