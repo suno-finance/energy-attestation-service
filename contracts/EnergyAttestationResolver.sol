@@ -9,8 +9,9 @@ import { IEnergyRegistry } from "./IEnergyRegistry.sol";
 
 /// @title EnergyAttestationResolver
 /// @notice EAS resolver that validates energy attestations and delegates all attestation state
-///         reads/writes to EnergyRegistry. Its own state is limited to the immutable registry
-///         address, its owner/pending owner (Ownable2Step) and the paused flag (Pausable); it holds
+///         reads/writes to EnergyRegistry. Its own state is limited to the immutable EAS address
+///         (SchemaResolver), the immutable registry address, its owner/pending owner (Ownable2Step)
+///         and the paused flag (Pausable); it holds
 ///         no watcher, project or energy data, so it can be replaced without migrating any data.
 ///         Multiple resolver versions can run concurrently during a migration window; pause this
 ///         contract to end the old version.
