@@ -35,7 +35,7 @@ the schema UID is then identical too (`0xb9c1…f7e0`). Sepolia is not a target 
 
 1. **EAS Schema** -- Registered on EAS SchemaRegistry, defines the energy attestation data structure
 2. **EnergyAttestationResolver** -- Custom resolver attached to the schema (immutable once deployed): attester whitelisting checks and data validation; it delegates all attestation state to the registry and holds only the immutable registry address, its owner, pending owner and paused flag
-3. **EnergyRegistry** -- UUPS-upgradeable state contract (proxy address is permanent): watchers, projects, attesters, per-UID records, accumulators, all events. Current implementation is v2 (see `docs/UPGRADE-v2.md`)
+3. **EnergyRegistry** -- UUPS-upgradeable state contract (proxy address is permanent): watchers, projects, attesters, per-UID records, accumulators, all events. The source tree's implementation is v2; the deployed proxies run v1 until the upgrade (see `docs/UPGRADE-v2.md`)
 4. **Deployment & interaction scripts** -- Hardhat scripts for deploying, registering schemas, and submitting attestations
 
 ### Schema Design
@@ -58,7 +58,7 @@ Batch reporting is supported via EAS's `multiAttest()` for submitting multiple p
 - **Project check**: Read the project from the registry (`isProjectRegistered`, `getProjectWatcherId`); projects, watchers and metadata live in the registry. The deployed resolver predates v2 and does not call `getProjectContext` (a v2 view for future resolvers)
 - **Data validation**: Reject invalid attestations (empty method, zero reading count/interval, length mismatch, unregistered projects); zero energy is valid
 - **Pause**: The resolver owner can `pause()` new attestations and replacements (`EnforcedPause()`); revocations are not paused
-- **State**: None in the resolver. The registry tracks totals per project and per watcher (no protocol-wide total on-chain)
+- **State**: No attestation state in the resolver (only the immutable registry address, its owner, pending owner and paused flag). The registry tracks totals per project and per watcher (no protocol-wide total on-chain)
 - **Corrections**: Via replacement (new attestation with `refUID`); direct revocation is blocked unless the attestation was already replaced
 
 ### Key EAS Patterns to Follow
