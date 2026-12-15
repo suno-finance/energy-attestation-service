@@ -117,6 +117,29 @@ The pending address is cleared on accept. The function names and the `*Transferr
 but `transferWatcherOwnership`/`transferEnergyTypeAdmin` **no longer move the role by themselves**: integrations
 that relied on one-step transfers must add the accept call.
 
+### Two-step project transfer (replaces v1 `transferProject`)
+
+v1's one-step `transferProject(projectId, toWatcherId)` (source watcher owner only, the target did not consent) is
+**removed**; its selector no longer exists on the proxy after the upgrade. v2:
+
+| Step | Caller | Function | Event |
+| --- | --- | --- | --- |
+| Propose | owner of the project's current (source) watcher | `proposeProjectTransfer(projectId, toWatcherId)` | `ProjectTransferProposed(projectId, fromWatcherId, toWatcherId, proposer)` |
+| Accept | owner of the target watcher | `acceptProjectTransfer(projectId)` | `ProjectTransferred(projectId, fromWatcherId, toWatcherId)` (the v1 event) |
+| Cancel | owner of the current source watcher | `cancelProjectTransfer(projectId)` | `ProjectTransferCancelled(projectId, fromWatcherId, toWatcherId)` |
+
+View `getPendingProjectTransfer(projectId) → (toWatcherId, fromWatcherId, proposer)`, `(0, 0, 0x0)` if none. A new
+proposal overwrites the pending one. Everything v1's `transferProject` checked is still checked, on propose **and**
+on accept: registered project (`ProjectNotRegistered`), registered target (`WatcherNotRegistered`), no suspended
+source or target (`WatcherIsSuspended`). Accept moves the totals and the project lists exactly as v1 did (swap-and-pop
+from the source, push onto the target) and clears the proposal; per-UID records, attested periods, the chain tip and
+per-project attesters belong to the project and are unaffected. New errors: `NoPendingProjectTransfer(projectId)`
+(accept or cancel without a proposal) and `StaleProjectTransfer(projectId)`: a proposal is bound to its source
+watcher and proposer, so accept reverts if the project is no longer under that watcher or the watcher's owner is no
+longer the proposer (for example after `acceptWatcherOwnership`, or after a v1 one-step transfer during a rollback,
+which does not touch slot 26). Cancel is allowed while either watcher is suspended and on a deregistered project;
+a deregistered project's proposal can never be accepted. Error order and details: README, "Project transfer".
+
 ### Energy type hygiene
 
 `registerEnergyType` rejects id 0 (`InvalidEnergyType(0)`) and an id that is currently registered
@@ -138,7 +161,9 @@ suspending a suspended watcher reverts with `WatcherIsSuspended`, unsuspending a
 - There is **no protocol-wide accumulator on-chain**; protocol-wide figures are computed by indexers. The
   subgraph excludes suspended watchers from `Protocol` / `EnergyType` totals (README, "Suspension and global totals").
 - While suspended: `recordAttestation` reverts (`WatcherIsSuspended(watcherId)`), `registerProject` reverts,
-  `transferProject` from **or** to the watcher reverts (otherwise its totals could be moved into a fresh watcher).
+  `proposeProjectTransfer` and `acceptProjectTransfer` from **or** to the watcher revert (otherwise its totals could
+  be moved into a fresh watcher; a proposal made before the suspension cannot be accepted during it);
+  `cancelProjectTransfer` stays allowed.
 - While suspended, `recordReplacement` is **allowed**, so the watcher can correct its numbers; the owner
   unsuspends after verifying. Consequently the suspended watcher's per-project and per-watcher totals **can still
   change** during the suspension (through replacements); they stay excluded from any global figure an indexer
@@ -189,14 +214,16 @@ delay (`execute(target, value, data, predecessor, salt)`: the same values, witho
 
 ### Removed
 
-The never-emitted `EnergyRevoked` event is removed from the contract and the subgraph ABI.
+The never-emitted `EnergyRevoked` event is removed from the contract and the subgraph ABI. The one-step
+`transferProject` function is removed (see "Two-step project transfer").
 
 ### Unchanged
 
-Every v1 external function signature and return type, every v1 event signature (except the removed
-`EnergyRevoked`) and every v1 custom error are kept; `recordAttestation` and `recordReplacement` (including
-its `oldEnergyWh` parameter) keep their exact signatures, so the deployed resolver keeps working.
-`test/EnergyRegistryV2.test.ts` checks the v1 ABI is a subset of v2.
+Every v1 external function signature and return type (except the removed `transferProject`), every v1 event
+signature (except the removed `EnergyRevoked`; `ProjectTransferred` is kept and now fires on accept) and every v1
+custom error are kept; `recordAttestation` and `recordReplacement` (including its `oldEnergyWh` parameter) keep
+their exact signatures, so the deployed resolver keeps working. `test/EnergyRegistryV2.test.ts` checks the v1 ABI
+is a subset of v2 apart from those two.
 
 <a id="gas"></a>
 ### Gas (measured, `test/Gas.test.ts`)
@@ -205,15 +232,15 @@ End to end through the real EAS contracts (`EAS.attest` → resolver → registr
 
 | Scenario | Readings | v1 | v2 | Delta |
 | --- | --- | --- | --- | --- |
-| First attestation of a project | 1 | 564,984 | 567,619 | +2,635 |
-| New attestation (subsequent) | 1 | 513,740 | 516,375 | +2,635 |
-| Replacement | 1 | 564,917 | 585,127 | +20,210 |
-| First attestation of a project | 31 | 1,252,873 | 1,255,508 | +2,635 |
-| New attestation (subsequent) | 31 | 1,201,617 | 1,204,252 | +2,635 |
-| Replacement | 31 | 1,325,435 | 1,345,646 | +20,211 |
+| First attestation of a project | 1 | 564,984 | 567,905 | +2,921 |
+| New attestation (subsequent) | 1 | 513,740 | 516,661 | +2,921 |
+| Replacement | 1 | 564,917 | 585,413 | +20,496 |
+| First attestation of a project | 31 | 1,252,873 | 1,255,794 | +2,921 |
+| New attestation (subsequent) | 31 | 1,201,617 | 1,204,538 | +2,921 |
+| Replacement | 31 | 1,325,435 | 1,345,932 | +20,497 |
 
 The deltas are stable between runs, and `test/Gas.test.ts` bounds them: a new attestation's delta must be above 0
-and below 2,700, a replacement's below 20,500. The 1 gas difference between the
+and below 3,000, a replacement's below 20,800. The 1 gas difference between the
 1-reading and the 31-reading replacement deltas comes from execution, not calldata (within a row, v1 and v2 submit
 byte-identical calldata), e.g. memory expansion rounding that depends on the readings length. Absolute numbers can shift with calldata or the environment (EAS version, hardfork, compiler
 settings); compare deltas, not absolutes.
@@ -226,12 +253,13 @@ Where the net deltas come from:
   project's other fields) and the uint192 bound plus the three record write guards (period, zero UID, UID reuse; about 150 for the four
   together:
   the UID-reuse check reads the slot that is written next, so the cold-access surcharge only moves from the
-  `SSTORE` to the `SLOAD`). Those items add up to about 2,350; the remaining ~285 of the measured 2,635 is not
-  attributed to a single item (the extra code's stack, jump and dispatch work).
+  `SSTORE` to the `SLOAD`). Those items add up to about 2,350; the remaining ~570 of the measured 2,921 is not
+  attributed to a single item (the extra code's stack, jump and dispatch work; adding the project-transfer
+  functions alone raised every delta by 286 gas, with no change to the attestation code path).
 - **Replacement, about +20k.** The new UID's record goes to a fresh slot (22,100) and the old record is read
   (2,100), plus the `newUid == oldUid` check (22 gas, a pure comparison): about 24,200. v2 no longer does v1's
   rewrite of the existing `[project][from][to]` period-map slot (about 5,000: cold access plus a non-zero to
-  non-zero write), which brings it to about 19,200; the remaining ~1,000 of the measured 20,210 is not attributed
+  non-zero write), which brings it to about 19,200; the remaining ~1,300 of the measured 20,496 is not attributed
   to a single item (it includes the guards a replacement shares with a new attestation: the registered-project guard,
   about 100, and the uint192 bound and record write guards, about 150). About +1.2% on a real Polygon replacement (1,719,855 gas).
 
@@ -247,11 +275,12 @@ Verified by `test/RegistryUpgrade.test.ts` (solc `storageLayout` diff and OpenZe
 | 23 | `__gap[1]` | `_suspendedWatchers` — `mapping(uint64 => bool)` |
 | 24 | `__gap[2]` | `_pendingWatcherOwners` — `mapping(uint64 => address)` |
 | 25 | `__gap[3]` | `_pendingEnergyTypeAdmin` — `address` |
-| 22–71 / 26–71 | `uint256[50] __gap` | `uint256[46] __gap` (same end slot, 71) |
+| 26 | `__gap[4]` | `_pendingProjectTransfers` — `mapping(uint64 => PendingProjectTransfer)`; each entry takes 2 slots at `keccak256(abi.encode(uint64 projectId, uint256 26))` + 0/1: word 0 = `proposer` (low 20 bytes) and `toWatcherId` (next 8 bytes), word 1 = `fromWatcherId` |
+| 22–71 / 27–71 | `uint256[50] __gap` | `uint256[45] __gap` (same end slot, 71) |
 
 `Initializable` and `UUPSUpgradeable` (OpenZeppelin 5) use namespaced/immutable storage and take no
 sequential slots. The gap slots were never written by v1, so the new variables start at zero: no pending
-proposals, no suspended watchers, no records for v1 attestations.
+proposals (watcher owner, energy type admin, project transfer), no suspended watchers, no records for v1 attestations.
 
 ## 3. How the owner upgrades
 
@@ -260,16 +289,20 @@ The upgrade is a single call on the **proxy** from the registry owner:
 
 **Source.** "This commit" means the git commit that contains this version of the document: build, deploy, dry-run
 and verify from that same checkout, and record its hash (`git rev-parse HEAD`, also printed by the deploy script)
-in the upgrade record. No tag is created by this repository.
+in the upgrade record. Once this branch is merged, the owner tags the merge commit `registry-v2.0.0`
+(`git tag -a registry-v2.0.0 <merge commit> -m "EnergyRegistry v2"`, then push the tag); deep links in the upgrade
+records and integrator docs point to that tag, and the implementation deployed in step 2 must be built from it.
 
-<a id="upgrade-record"></a>**Upgrade record.** The owner's archive of one network's upgrade: the step-1 snapshot file,
-the source commit, the v2 implementation address and its deploy transaction (step 2), the dry-run output (step 3),
-the upgrade transaction hash (step 5), the step-6 output, the step-0 result (the authorized resolvers found and
-any inverted units) and the second-RPC cross-check output. This repository has no file for it; where it is kept is
-the owner's decision. `deployment-addresses.json` keeps `registryImpl` = the v1 implementation of the original
-deployment: the deploy script does not update it, and whether to update it after step 6 is the owner's decision.
-Integrators take the current implementation from the proxy itself (EIP-1967 slot, or the last `Upgraded` log),
-never from a document. All signatures, selectors and topics are in
+<a id="upgrade-record"></a>**Upgrade record.** One file per network, `docs/upgrades/<network>.md` (`amoy`, `celo`,
+`polygon`), copied from [docs/upgrades/TEMPLATE.md](upgrades/TEMPLATE.md) and committed after step 6: the source
+commit / tag, the step-0 result (the authorized resolvers found and any inverted units), the step-1 snapshot block and
+the SHA-256 of the snapshot file (`shasum -a 256 <file>`; the file itself is kept by the owner, outside git), the v2
+implementation address and its deploy transaction (step 2), the dry-run output (step 3), the upgrade transaction
+hash and block (step 5), the step-6 output and the second-RPC cross-check output. In the same commit, set
+`registryImpl` of that network in `deployment-addresses.json` to the new implementation address (the deploy script
+does not do it; the previous value, the v1 implementation and rollback target, goes into the record). Integrators
+still take the current implementation from the proxy itself (EIP-1967 slot, or the last `Upgraded` log); the file is
+the human-readable trail. All signatures, selectors and topics are in
 [docs/ABI.md](ABI.md) (generated from the compiled contracts; `abi/*.json` are the full ABIs).
 
 **Order across networks.** Amoy first (rehearsal of every step below), then Celo, then Polygon. Before moving to the
@@ -306,10 +339,13 @@ deploy from a clean checkout that has it).
 
 **One RPC is trusted.** Steps 0, 1, 3 and 6 read through a single `RPC_URL` / `FORK_URL`; a wrong or malicious
 endpoint can show a consistent false state. For mainnet, cross-check with a second, independent RPC (or check the
-implementation slot, owner and `Upgraded` log on the explorer). No variable pins the block (each run reads at its
-own latest − `CONFIRMATIONS`), so two snapshots usually land on different blocks and their `values` may differ by
-the events in between. Compare them with the tool instead: before step 5, run `MODE=verify` against the second RPC
-with the first RPC's snapshot file; its first two check lines (`every registry event … applied` and `every snapshot
+implementation slot, owner and `Upgraded` log on the explorer). By default each run reads at its own latest −
+`CONFIRMATIONS`, so two snapshots land on different blocks. `BLOCK=<n>` pins the read block exactly (both modes;
+it must not be above the RPC's latest block, and `CONFIRMATIONS` is then ignored): take the second RPC's snapshot
+with `BLOCK=<meta.blockNumber of the first>` and the two files must have equal `values` and `storage` (only
+`meta.takenAt` differs), e.g. `diff <(jq 'del(.meta.takenAt)' a.json) <(jq 'del(.meta.takenAt)' b.json)`. That
+needs the second RPC to still hold that block's state (archive, or within ~128 blocks). Alternatively, before step
+5, run `MODE=verify` against the second RPC with the first RPC's snapshot file; its first two check lines (`every registry event … applied` and `every snapshot
 value equals the snapshot plus those events`) must be `[ok]`, and so must `no Initialized event …`, while the
 implementation and `Upgraded` lines fail by design because nothing was upgraded yet (if the second RPC is behind the
 snapshot block, the run stops with exit 2: wait and rerun). [Verify on a proxy that still runs v1](#verify-on-v1)
@@ -322,7 +358,7 @@ and 6: `PRIVATE_KEY_*` from `.env` end up in the environment, but nothing reads 
 leftover `REGISTRY_ADDRESS`, `RESOLVER_ADDRESS`, `EAS_ADDRESS` or `SCHEMA_UID` in `.env` (for example from Amoy)
 silently overrides the `deployment-addresses.json` defaults on another chain, and so does any other variable these
 scripts read (`NEW_IMPLEMENTATION`, `SNAPSHOT_FILE`, `KNOWN_ATTESTATION`, `PROBE_ADDRESSES`, `PROBE_FROM_BLOCK`,
-`MODE`, `CONFIRMATIONS`, `LOG_CHUNK`, `CONCURRENCY`, `MAX_IDS`, `FORK_URL`, `RPC_URL`). The scripts must run from the
+`MODE`, `BLOCK`, `CONFIRMATIONS`, `LOG_CHUNK`, `CONCURRENCY`, `MAX_IDS`, `FORK_URL`, `RPC_URL`). The scripts must run from the
 repository root (they read `abi/` and `deployment-addresses.json` relative to it), which is where `.env` lives: move
 `.env` aside for these steps, or set every variable explicitly in the shell, and check the proxy and chain id each
 script prints.
@@ -351,12 +387,16 @@ script prints.
    ```
 
    It reads, at the pinned block (latest − `CONFIRMATIONS`, default 32, so a reorg of the newest blocks cannot move
-   it): `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()`, the next ids,
-   `isAuthorizedResolver(<resolver>)`, every watcher and project (all IDs, no cap), energy types 0–255, and the
-   EIP-1967 implementation slot, and writes `registry-snapshot-<chainId>-<block>.json` (or `SNAPSHOT_FILE`; the
+   it; or exactly `BLOCK`): `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()`, the next ids,
+   `isAuthorizedResolver(<resolver>)`, every watcher and project (all IDs, no cap), energy types 0–255, the
+   EIP-1967 implementation slot, the **raw v2 slots** with `eth_getStorageAt` (the words of slots 22–26, the slot-23
+   and slot-24 entries of every watcher, the slot-26 entries of every project and slot 25; v1 has no views for them,
+   so this is how a snapshot of a rolled-back proxy sees what an earlier v2 period left), and whether the proxy
+   answers the v2 view `getPendingEnergyTypeAdmin()` (`meta.registryVersion` = `v2`, else `v1`), and writes `registry-snapshot-<chainId>-<block>.json` (or `SNAPSHOT_FILE`; the
    default name, and any `registry-snapshot-*.json`, is git-ignored, so step 2's clean-tree check still passes; a
    custom `SNAPSHOT_FILE` with another name inside the repository dirties the tree and step 2 refuses on Celo and
-   Polygon). It prints
+   Polygon). It prints the registry version, the raw slots 23–26 that are set (with a
+   `WARNING` on a v1 proxy: they were left by an earlier v2 period and apply again after a re-upgrade, section 5), and
    the **current implementation = ROLLBACK TARGET** and whether its code is the v1 baseline of this repository (if it
    is not, stop: the storage-layout proof and the dry-run comparison assume that baseline; find out what the proxy
    runs before going on, on Amoy too). `meta.implementationCode` holds that result: the label of the first candidate
@@ -394,7 +434,10 @@ script prints.
    `PROBE_FROM_BLOCK=<proxy deployment block>` to derive the probes from every `AttesterAdded` /
    `WatcherAttesterAdded` event from that block up to the snapshot block (merged with `PROBE_ADDRESSES`; it scans
    logs in `LOG_CHUNK` blocks). Keep the file with the [upgrade record](#upgrade-record). Its shape:
-   `meta` = `{chainId, blockNumber, proxy, implementation, resolvers[], probes[], takenAt, implementationCode}` and
+   `meta` = `{chainId, blockNumber, proxy, implementation, resolvers[], probes[], takenAt, registryVersion, implementationCode}`,
+   `storage` = `{slots: {"22".."26": word}, suspended: {<watcherId>: true}, pendingWatcherOwner: {<watcherId>: address},
+   pendingEnergyTypeAdmin, pendingProjectTransfer: {<projectId>: {toWatcherId, fromWatcherId, proposer}}}` (only set
+   entries; a mapping's own slot word is always zero; slot 22 is keyed by UID and cannot be enumerated) and
    `values` = `owner`, `pendingOwner`, `energyTypeAdmin`, `nextWatcherId`, `nextProjectId`, `resolver:<address>`
    (bool), `watcher:<id>` = `{owner, registered, name, projects[], generated, consumed, attesters[]}`,
    `project:<id>` = `{watcherId, registered, energyType, name, generated, consumed, lastTimestamp, metadataURI,
@@ -503,7 +546,9 @@ script prints.
    `(blockNumber, logIndex)`. It **replays** those events onto the snapshot values into an expected state (e.g.
    `EnergyAttested` adds `energyWh` to the project's and its watcher's total and sets the chain tip;
    `ProjectTransferred` moves the totals, swap-and-pops the source list and pushes onto the target list, the
-   contract's rule in README [order of `getWatcherProjects`](../README.md#watcher-projects-order)) and checks
+   contract's rule in README [order of `getWatcherProjects`](../README.md#watcher-projects-order); under v2 rules it
+   also needs the matching `ProjectTransferProposed` with the same source and a proposer that still owns the source
+   watcher) and checks
    **each event against the expected state it applies to**: the event's previous / from / current fields and the
    contract's precondition. Checked: the previous registry owner, energy type admin and watcher owner, and after
    the upgrade the expected pending one on accept; suspension state (suspend needs an active watcher, unsuspend a
@@ -513,8 +558,11 @@ script prints.
    registered type or 0); next ids; registered projects; the chain tip and the project's energy type of an
    attestation; for a replacement, that `oldUid` was not already replaced in the window and is the UID the window
    last put at that period start, and, for a UID attested inside the window, the same project and period and the
-   recorded `oldEnergyWh`. Events before the `Upgraded` event follow v1 semantics (one-step watcher-owner and
-   energy-type-admin transfers). It then compares the expected state with what it read: activity in between is
+   recorded `oldEnergyWh`. The v2-only state (suspensions, pending watcher owners, pending admin, pending project
+   transfers) starts from the snapshot's raw slots, not from zero. Events before the `Upgraded` event follow the
+   snapshot's `meta.registryVersion`: `v1` (the default, also for snapshot files written before the field existed)
+   = one-step watcher-owner, energy-type-admin and project transfers that leave slots 24–26 as they are, no
+   suspension or registered-project checks; `v2` = the two-step rules. It then compares the expected state with what it read: activity in between is
    expected, but a recorded value must be what the snapshot plus the events produce, so a storage change without
    its event fails. After the upgrade it also reads back the attestation storage the window's events wrote:
    `getReplacementUID(oldUid)` = `newUid` for every `EnergyReplaced` (also for UIDs older than the snapshot),
@@ -544,6 +592,10 @@ script prints.
 If step 6 fails, compare the failing values with the snapshot and decide between a fix-forward upgrade and the
 rollback of section 5. The rollback target is `meta.implementation` of the step-1 snapshot file.
 
+**After step 6 passes (record).** Copy [docs/upgrades/TEMPLATE.md](upgrades/TEMPLATE.md) to
+`docs/upgrades/<network>.md`, fill it in (see [Upgrade record](#upgrade-record)), set that network's `registryImpl` in
+`deployment-addresses.json` to the step-2 address, and commit both in one commit. Only then move to the next network.
+
 ## 4. Post-upgrade verification (read-only)
 
 The dry-run script runs these checks on the fork (the last item as its end-to-end step). On the real chain
@@ -572,9 +624,10 @@ compare).
 - For project IDs 1–`MAX_IDS`: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
 - New views answer, with the fresh-state values: `isWatcherSuspended(w)` = false, `getPendingWatcherOwner(w)` =
   `0x0` (the dry run checks watcher 1; `MODE=verify` checks every watcher), `getPendingEnergyTypeAdmin()` = `0x0`,
-  `hasAttestationRecord(0x0)` = false. On the real chain a v2 event after the upgrade (`WatcherSuspended`,
-  `*TransferStarted`, accept) legitimately changes the first three; `MODE=verify` expects exactly what those
-  events say.
+  `getPendingProjectTransfer(p)` = `(0, 0, 0x0)` (`MODE=verify` only, every project), `hasAttestationRecord(0x0)` =
+  false. On the real chain a v2 event after the upgrade (`WatcherSuspended`, `*TransferStarted`,
+  `ProjectTransferProposed`, accept, cancel) legitimately changes them; `MODE=verify` expects exactly the snapshot's
+  raw slots 23–26 (all zero on a first upgrade) plus what those events say.
 - `UPGRADE_INTERFACE_VERSION()` = `"5.0.0"`.
 - The next attestation through EAS succeeds and `getAttestationRecord(newUid)` returns its `(toTimestamp, energyWh)`
   (the dry run also replaces the v1 attestation through EAS and checks `getAttestedPeriodUID`,
@@ -588,7 +641,7 @@ compare).
   `0xaC3781838d7c1304329768E95D4F9FA5BeC18E7B`, Amoy `0x1e951f46F74cce1fA0b14ca0FbDB039d944469fB`; the snapshot is
   authoritative). The rollback is `upgradeToAndCall(<that address>, 0x)` from the owner.
 - State written by v2 stays in storage after any later upgrade: per-UID records, suspension flags and pending
-  proposals remain in slots 22–25. A v1 implementation ignores them, but **v1 does not know that v2 stopped writing
+  proposals (watcher owner, energy type admin, project transfer) remain in slots 22–26. A v1 implementation ignores them, but **v1 does not know that v2 stopped writing
   the `[project][from][to]` map**: after attestations recorded by v2, a rollback to v1 would see those periods as
   free in that map (`getAttestedPeriodUID` would return `bytes32(0)` for them; duplicates are still caught by the start map, as `PeriodStartAlreadyAttested`), and v1 replacements of v2 attestations would fail with `AttestationNotFound`.
 - **Stale UIDs after a rollback.** When v2 replaces a v1 attestation it re-points only the start map; the v1 map
@@ -598,16 +651,23 @@ compare).
   rolling forward to a fixed implementation over rolling back to v1.
 - **What the tools support for a fix-forward (v2 → v2.x).** The storage check is in the repository only for
   v1 → v2 (`test/RegistryUpgrade.test.ts`: solc layout diff and `validateUpgrade(V1, V2)`); for v2.x, add the same
-  test with v2 as the base (copy `contracts/EnergyRegistry.sol` of this commit as a fixture, as was done for v1) or
-  run the `@openzeppelin/hardhat-upgrades` `validateUpgrade` by hand. `MODE=verify` does not support v2 → v2.x: it
-  treats every event before the `Upgraded` as v1 (one-step transfers, no suspension checks), its v1-compatible
-  snapshot cannot hold suspensions, pending proposals or records, and its code check expects this commit's v2. The
-  dry run does not either: its "known v1 attestation" on a proxy that already runs v2 gets a record, so
-  `hasAttestationRecord(uid) = false` fails. A v2 → v2.x upgrade needs its own verification procedure.
+  test with v2 as the base (copy `contracts/EnergyRegistry.sol` of the `registry-v2.0.0` tag as a fixture, as was
+  done for v1) or run the `@openzeppelin/hardhat-upgrades` `validateUpgrade` by hand. **`MODE=verify` supports
+  v2 → v2.x** (`test/RegistrySnapshot.test.ts`, "v2 -> v2.x"): take `MODE=snapshot` on the proxy while it runs v2
+  (it records `meta.registryVersion = v2` and the raw slots 22–26), upgrade, then run `MODE=verify` from the v2.x
+  checkout against that previous v2 snapshot. Events before the `Upgraded` are checked with the v2 rules, the
+  suspensions and proposals start from the snapshot's raw slots, and the code check expects
+  `contracts/EnergyRegistry.sol` of the checked-out commit (v2.x). Differences from a first upgrade: step 1's
+  `meta.implementationCode` prints `none of` for the running v2 once the tree holds v2.x (compare its address with the
+  `registryImpl` of the previous upgrade record instead); a UID replaced in the window but attested before the
+  snapshot is not checked for the absence of a record (it may be a v2 unit); `KNOWN_ATTESTATION` checks only
+  `getAttestedPeriodUID` (its unit may have a record). The dry run does not support v2 → v2.x: its "known v1
+  attestation" on a proxy that already runs v2 gets a record, so `hasAttestationRecord(uid) = false` fails; rely on
+  step 6 there.
 - Never upgrade to an implementation whose storage layout was not checked against v2 (run the storage-layout
   test and `validateUpgrade` with v2 as the base). **The one exception is the rollback to the v1 implementation of
-  the snapshot:** `validateUpgrade(v2 -> v1)` fails by design, because v1 drops the four v2 variables. The rollback is
-  still storage-safe for v1: `test/RegistryUpgrade.test.ts` proves that v1's layout is v2's with slots 22–25 back
+  the snapshot:** `validateUpgrade(v2 -> v1)` fails by design, because v1 drops the five v2 variables. The rollback is
+  still storage-safe for v1: `test/RegistryUpgrade.test.ts` proves that v1's layout is v2's with slots 22–26 back
   inside `__gap`, which v1 never reads. Rolling back is therefore a deliberate skip of that check, for that address
   only; any other implementation (a v2.x fix) must pass it.
 - **Verifying a rollback.** `MODE=verify` does not support it (it requires the new implementation to answer the v2
@@ -616,53 +676,49 @@ compare).
   between them changed, and `meta.implementation` of the second must be the v1 address, which the script also reports
   as the v1 baseline. The proxy's last `Upgraded` log must name that address, and the next regular attestation
   through EAS must succeed.
-- **Upgrading to v2 again after a rollback revives slots 22–25.** Stale pending proposals become acceptable again
+- **Upgrading to v2 again after a rollback revives slots 22–26.** Stale pending proposals become acceptable again
   (a pending watcher owner or energy type admin can take the role even if v1 moved it one-step in the meantime; such
   a v1 transfer also made the subgraph clear `Watcher.pendingOwner`, while the chain keeps the slot-24 address until
-  it is neutralized after the re-upgrade),
-  and a suspension flag applies again. The flag can only come from a v2 `suspendWatcher`, whose `WatcherSuspended`
-  was indexed, and v1 cannot emit `WatcherUnsuspended`, so after the re-upgrade the subgraph and the chain agree that
-  the watcher is suspended. They diverge during the rollback window: v1 does not enforce the suspension, so the
-  watcher may attest, and the subgraph, which still shows it suspended, keeps those attestations out of its global
-  totals. v1 has no views for these slots, so read them before the
-  re-upgrade with `eth_getStorageAt(proxy, slot)`: slot 25 is `_pendingEnergyTypeAdmin` (the address in the low 20
-  bytes); for each watcher id `w`, `keccak256(abi.encode(uint64 w, uint256 24))` is its pending owner and
-  `keccak256(abi.encode(uint64 w, uint256 23))` its suspension flag (non-zero = suspended). Right after the
-  re-upgrade, in the same block if you can (e.g. one Safe batch), neutralize what you found: a pending proposal by
-  proposing the current holder's own address (`transferWatcherOwnership(w, <current owner>)` from the watcher owner,
-  `transferEnergyTypeAdmin(<current admin>)` from the admin), a suspension you no longer want with `unsuspendWatcher(w)`
-  (owner; it emits `WatcherUnsuspended`). Then confirm with `getPendingWatcherOwner`, `getPendingEnergyTypeAdmin` and
+  it is neutralized after the re-upgrade; a pending project transfer can be accepted if the project is still under
+  the proposal's source watcher and that watcher is still owned by the proposer, otherwise it reverts
+  `StaleProjectTransfer`), and a suspension flag applies again. The flag can only come from a v2 `suspendWatcher`,
+  whose `WatcherSuspended` was indexed, and v1 cannot emit `WatcherUnsuspended`, so after the re-upgrade the subgraph
+  and the chain agree that the watcher is suspended. They diverge during the rollback window: v1 does not enforce the
+  suspension, so the watcher may attest, and the subgraph, which still shows it suspended, keeps those attestations
+  out of its global totals. v1 has no views for these slots; the step-1 snapshot taken on the rolled-back proxy reads
+  them raw and lists the set ones (`storage` in the file, and the printed `Raw v2 slots 23-26 set` line). The slots by
+  hand, if needed: slot 25 is `_pendingEnergyTypeAdmin` (the address in the low 20 bytes); for each watcher id `w`,
+  `keccak256(abi.encode(uint64 w, uint256 24))` is its pending owner and `keccak256(abi.encode(uint64 w, uint256 23))`
+  its suspension flag (non-zero = suspended); for each project id `p`, `keccak256(abi.encode(uint64 p, uint256 26))`
+  and the next slot hold its pending transfer (section 2). Right after the re-upgrade, in the same block if you can
+  (e.g. one Safe batch), neutralize what you found: a pending proposal by proposing the current holder's own address
+  (`transferWatcherOwnership(w, <current owner>)` from the watcher owner, `transferEnergyTypeAdmin(<current admin>)`
+  from the admin), a pending project transfer with `cancelProjectTransfer(p)` from the owner of the project's current
+  watcher, a suspension you no longer want with `unsuspendWatcher(w)` (owner; it emits `WatcherUnsuspended`). Then
+  confirm with `getPendingWatcherOwner`, `getPendingEnergyTypeAdmin`, `getPendingProjectTransfer` and
   `isWatcherSuspended`. A same-block batch needs every holder in it; otherwise a stale pending address has the time
   between the two transactions to accept.
 - **Verifying a re-upgrade.** Repeat section 3 from step 0, with a fresh step-1 snapshot taken on the rolled-back v1
-  proxy, then steps 2–6. Slots 22–25 that you read as set before the re-upgrade make some checks fail by design; the
-  tools cannot know them (v1 has no views for them). Accept exactly the entries below, for exactly the slots you read
-  as set, and require every other check to pass. This is a limit of the tools, not of the upgrade.
+  proxy, then steps 2–6 (`test/RegistrySnapshot.test.ts`, "re-upgrade"). Because the snapshot holds the raw slots
+  23–26, step 6 expects them: every slot you leave alone verifies cleanly (the watcher stays suspended, the proposal
+  stays pending), every neutralization above verifies cleanly, and activity of a stale-suspended watcher during the
+  rollback window is not flagged (v1 rules apply before the `Upgraded`). What step 6 still reports:
+  - **A stale proposal accepted.** An accept of a proposal that came from the snapshot's raw slots and was not
+    renewed after the re-upgrade fails the replay line `every registry event in blocks … applied (…)` with the entry
+    `… accepts a proposal left in storage by an earlier v2 period (stale since the rollback; …)`. That is a takeover
+    by a stale proposal, not a tool limit; never accept it.
   - **Step 3 (dry run).** Right after the simulated upgrade it checks watcher 1 and the admin with fixed expectations:
     `[FAIL] isWatcherSuspended(1) = false` if watcher 1's slot 23 is set, `[FAIL] getPendingWatcherOwner(1) = 0x0`
     if its slot 24 is set, `[FAIL] getPendingEnergyTypeAdmin() = 0x0` if slot 25 is set; the script then exits 1.
-    Neutralizing happens on the real chain after step 5, so these stay in the dry run.
-  - **Step 6, suspension (slot 23).** The replay starts with no suspended watcher. Left alone, the flag shows in the
-    single check line `isWatcherSuspended / getPendingWatcherOwner match the v2 events since the snapshot for every
-    watcher (false / 0x0 otherwise): …` as the entry `watcher W suspended=true`. Cleared with `unsuspendWatcher`, the
-    event fails the replay instead, as the entry `block N log M: WatcherUnsuspended watcher W but it is not suspended
-    in the expected state` inside the check line `every registry event in blocks … applied (…)`.
-  - **Step 6, pending proposals (slots 24, 25).** Neutralized by the current holder (watcher owner for slot 24,
-    energy type admin for slot 25; the role of registry owner cannot do it for them, although on Polygon and Celo
-    the same EOA held both the registry owner and energy type admin roles as of the v1 deployment; confirm
-    on-chain), they verify cleanly: the replay
-    expects the current holder as pending. Left alone, they fail as the entry `watcher W pending owner <address>` in
-    the same combined line, or as `getPendingEnergyTypeAdmin() = 0x0… (…; found <address>)`. Neutralize them before
-    running step 6. If the stale address accepted first, the replay reports `WatcherOwnershipTransferred watcher W to
-    <address> but the expected pending owner is 0x0…` or `EnergyTypeAdminTransferred to <address> but the expected
-    pending admin is 0x0…`: that is a takeover by a stale proposal, not a tool limit; never accept it.
-  - **Records from the first v2 period (slot 22).** Such a UID keeps its record. If the re-upgrade window replaces
-    one that is still current, the replay expects no record for that `oldUid` (it was not introduced after the
-    upgrade), so the line `hasAttestationRecord(uid) = false for the N UID(s) of the window that v2 never recorded
-    …: <uid>` lists it: accept exactly those UIDs, the ones you can show were recorded in the first v2 period (their
-    `EnergyAttested` / `EnergyReplaced` came after the first `Upgraded` to v2 and before the rollback). For the same
-    reason use a v1-era attestation as `KNOWN_ATTESTATION`: one recorded in the first v2 period fails
-    `hasAttestationRecord(uid) = false`.
+    Neutralizing happens on the real chain after step 5, so these stay in the dry run; accept exactly those lines for
+    exactly the slots the step-1 snapshot lists.
+  - **Records from the first v2 period (slot 22).** Such a UID keeps its record, and slot 22 cannot be enumerated.
+    If the re-upgrade window replaces one that is still current, the replay expects no record for that `oldUid` (it
+    was not introduced after the upgrade), so the line `hasAttestationRecord(uid) = false for the N UID(s) of the
+    window that v2 never recorded …: <uid>` lists it: accept exactly those UIDs, the ones you can show were recorded
+    in the first v2 period (their `EnergyAttested` / `EnergyReplaced` came after the first `Upgraded` to v2 and before
+    the rollback). For the same reason use a v1-era attestation as `KNOWN_ATTESTATION`: one recorded in the first v2
+    period fails `hasAttestationRecord(uid) = false`.
 
 ## 6. Development dependency
 
@@ -674,11 +730,13 @@ only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips t
 ## 7. Off-chain consumers
 
 - **Subgraph**: new events `WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`,
-  `EnergyTypeAdminTransferStarted` are handled; `WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred` now fire
-  on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team: whoever deploys and operates the subgraph, i.e. holds `GRAPH_DEPLOY_KEY`); only the current pending owner/admin is indexed, not proposal history. Its handlers also index v1 history correctly (v1 events keep their signatures; `subgraph/tests/` replays real Polygon events recorded under v1), so deploy and sync it **before** the on-chain upgrade of each network: it then follows the upgrade without a gap. A v1 subgraph left running after the upgrade ignores the new events (suspensions, proposals). Deploying needs `GRAPH_DEPLOY_KEY` of the Studio account that owns the three subgraphs (README, "Subgraph development"). Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
+  `EnergyTypeAdminTransferStarted`, `ProjectTransferProposed`, `ProjectTransferCancelled` are handled
+  (`Project.pendingTransferTo` / `pendingTransferProposer`); `WatcherOwnershipTransferred` /
+  `EnergyTypeAdminTransferred` / `ProjectTransferred` now fire on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team: whoever deploys and operates the subgraph, i.e. holds `GRAPH_DEPLOY_KEY`); only the current pending owner/admin is indexed, not proposal history. Its handlers also index v1 history correctly (v1 events keep their signatures; `subgraph/tests/` replays real Polygon events recorded under v1), so deploy and sync it **before** the on-chain upgrade of each network: it then follows the upgrade without a gap. A v1 subgraph left running after the upgrade ignores the new events (suspensions, proposals). Deploying needs `GRAPH_DEPLOY_KEY` of the Studio account that owns the three subgraphs (README, "Subgraph development"). Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
   "Suspension and global totals"). The version label stays `v0.0.6` (`subgraph/package.json` `0.0.6`; never deployed) and ships with the v2 handlers.
-- **SDK**: the one-step transfer calls now only propose; add the accept calls, the new views, events and errors, and
-  drop `EnergyRevoked`. During the rollout one network can run v2 while another still runs v1; the registry
+- **SDK**: the one-step watcher-owner and admin transfer calls now only propose; add the accept calls. Replace
+  `transferProject` (removed; calling it on v2 reverts without data) with `proposeProjectTransfer` /
+  `acceptProjectTransfer` / `cancelProjectTransfer`. Add the new views, events and errors, and drop `EnergyRevoked`. During the rollout one network can run v2 while another still runs v1; the registry
   has no version view (the resolver's `version()` is EAS `SchemaResolver`'s semver, `1.3.0`, unrelated to the
   registry version), so detect v2 per network by calling a v2-only view on the proxy (README,
   [Independent indexers](../README.md#independent-indexers), "Implementation in effect") and treat only a
