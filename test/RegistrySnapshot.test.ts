@@ -18,6 +18,7 @@ import {
   readRegistryState,
   registryLogs,
   replayEvents,
+  uniqueAddresses,
   v2Checks,
   verifyAgainstSnapshot,
   type Replay,
@@ -530,6 +531,24 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
     const logs = await registryLogs(provider, before.meta.proxy, 0, await provider.getBlockNumber(), 5, attesterAddedTopics(iface));
     expect(logs.map((l) => iface.parseLog(l)!.name)).to.deep.equal(["AttesterAdded", "AttesterAdded", "WatcherAttesterAdded"]);
     expect(attesterAddresses(iface, logs)).to.deep.equal([stack.attester.address, stack.signers[8].address].sort());
+  });
+
+  it("a probe address given twice (any case) is recorded once, so a legitimate removal still verifies", async function () {
+    const connection = await hre.network.connect();
+    const stack = await deployStack(connection, "EnergyRegistryV1");
+    await stack.registry.connect(stack.watcherOwner).registerWatcher("W1");
+    await stack.registry.connect(stack.watcherOwner).registerProject(1, "P1", 1);
+    await stack.registry.connect(stack.watcherOwner).addAttester(1, stack.attester.address);
+    const provider = connection.ethers.provider as unknown as Provider;
+    const a = stack.attester.address;
+    const before = await readRegistryState(provider, abi, stack.proxyAddress, [await stack.resolver.getAddress()], await provider.getBlockNumber(), [a, a.toLowerCase()]);
+    expect(before.meta.probes).to.deep.equal([a]);
+    expect(uniqueAddresses([a.toLowerCase(), stack.signers[8].address, a])).to.deep.equal([a, stack.signers[8].address]);
+    await upgradeToV2(connection, stack);
+    await stack.registry.connect(stack.watcherOwner).removeAttester(1, a);
+    const result = await verifyNow(provider, before);
+    expect(result.mismatches).to.deep.equal([]);
+    expect(failed(result.checks)).to.deep.equal([]);
   });
 
   it("helpers: integer env values, bounded concurrency, log chunk guard, code classification", async function () {

@@ -40,7 +40,7 @@
 // or RPC error (nothing was verified).
 import hre from "hardhat";
 import { readFileSync, writeFileSync } from "node:fs";
-import { Interface, JsonRpcProvider, getAddress, type InterfaceAbi } from "ethers";
+import { Interface, JsonRpcProvider, type InterfaceAbi } from "ethers";
 import { NETWORK_BY_CHAIN_ID, parseKnownAttestation, remoteChainId } from "./dry-run-lib.js";
 import {
   EXIT,
@@ -51,6 +51,7 @@ import {
   intFromEnv,
   readRegistryState,
   registryLogs,
+  uniqueAddresses,
   verifyAgainstSnapshot,
   type CodeCandidate,
   type Snapshot,
@@ -102,7 +103,7 @@ async function main(): Promise<number> {
       throw new UsageError(`Chain ${chainId} is not in deployment-addresses.json: set REGISTRY_ADDRESS and RESOLVER_ADDRESS.`);
     }
     const block = await pinnedBlock();
-    const probes = (env("PROBE_ADDRESSES") ?? "").split(",").map((a) => a.trim()).filter((a) => a !== "").map((a) => getAddress(a));
+    let probes = uniqueAddresses((env("PROBE_ADDRESSES") ?? "").split(",").map((a) => a.trim()).filter((a) => a !== ""));
     const probeFrom = env("PROBE_FROM_BLOCK");
     if (probeFrom !== undefined) {
       let from: number;
@@ -114,7 +115,7 @@ async function main(): Promise<number> {
       const logs = await registryLogs(provider, proxy, from, block, logChunk, attesterAddedTopics(new Interface(abi)));
       const derived = attesterAddresses(new Interface(abi), logs);
       console.log(`PROBE_FROM_BLOCK=${from}: ${derived.length} address(es) ever added as attesters`);
-      for (const a of derived) if (!probes.includes(a)) probes.push(a);
+      probes = uniqueAddresses([...probes, ...derived]);
     }
     if (probes.length === 0) {
       console.log("WARNING: no probe addresses: attester rights will NOT be recorded or compared (set PROBE_ADDRESSES or PROBE_FROM_BLOCK).");

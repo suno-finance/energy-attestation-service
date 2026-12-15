@@ -86,6 +86,11 @@ export async function mapLimit<T>(tasks: Array<() => Promise<T>>, limit: number)
   return results;
 }
 
+/** Checksummed addresses without repeats (compared case-insensitively), in first-seen order. */
+export function uniqueAddresses(addresses: string[]): string[] {
+  return [...new Set(addresses.map((a) => getAddress(a)))];
+}
+
 /** Reads every value of the v1-compatible view surface at one block (the same calls work before and after v2). */
 export async function readRegistryState(
   provider: Provider,
@@ -96,6 +101,7 @@ export async function readRegistryState(
   probes: string[] = [],
   concurrency: number = DEFAULTS.CONCURRENCY
 ): Promise<Snapshot> {
+  probes = uniqueAddresses(probes); // a repeated probe would get two entries, of which the replay updates one
   const registry = new Contract(proxy, abi, provider as ContractRunner);
   const at = { blockTag: blockNumber };
   const call = (fn: string, ...args: unknown[]) => registry.getFunction(fn).staticCall(...args, at);
@@ -163,7 +169,7 @@ export async function readRegistryState(
       proxy: getAddress(proxy),
       implementation: getAddress("0x" + slot.slice(-40)),
       resolvers: resolvers.map((r) => getAddress(r)),
-      probes: probes.map((a) => getAddress(a)),
+      probes,
       takenAt: new Date().toISOString(),
     },
     values: jsonSafe(values) as Record<string, unknown>,
