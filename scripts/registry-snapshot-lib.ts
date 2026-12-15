@@ -247,7 +247,15 @@ const byLogPosition = (x: Log, y: Log) => x.blockNumber - y.blockNumber || x.ind
  */
 export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): Replay {
   const expected = JSON.parse(JSON.stringify(before.values)) as Record<string, unknown>;
-  const probes = before.meta.probes ?? [];
+  // Deduplicated as readRegistryState does; a snapshot with repeated probes keeps the first entry of each.
+  const rawProbes = (before.meta.probes ?? []).map((a) => getAddress(a));
+  const probes = uniqueAddresses(rawProbes);
+  if (probes.length !== rawProbes.length) {
+    for (const value of Object.values(expected)) {
+      const v = value as { attesters?: boolean[] } | null;
+      if (v && Array.isArray(v.attesters)) v.attesters = probes.map((a) => v.attesters![rawProbes.indexOf(a)]);
+    }
+  }
   const v2: V2Expectations = { pendingEnergyTypeAdmin: ZeroAddress, pendingWatcherOwner: {}, suspended: {} };
   const upgrades: Replay["upgrades"] = [];
   const problems: string[] = [];

@@ -609,6 +609,24 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
     expect(failed(result.checks)).to.deep.equal([]);
   });
 
+  it("a snapshot written with repeated probes (before deduplication) still verifies", async function () {
+    const { connection, stack, provider, before } = await v1WithActivity();
+    const a = stack.attester.address;
+    // As readRegistryState wrote it before probes were deduplicated: one attester entry per listed probe.
+    const old: Snapshot = JSON.parse(JSON.stringify(before));
+    old.meta.probes = [a, stack.signers[8].address, a.toLowerCase()];
+    for (const value of Object.values(old.values)) {
+      const v = value as { attesters?: boolean[] } | null;
+      if (v && Array.isArray(v.attesters)) v.attesters = [v.attesters[0], v.attesters[1], v.attesters[0]];
+    }
+    expect((old.values["project:1"] as { attesters: boolean[] }).attesters).to.deep.equal([true, false, true]);
+    await upgradeToV2(connection, stack);
+    await stack.registry.connect(stack.watcherOwner).removeAttester(1, a);
+    const result = await verifyNow(provider, old);
+    expect(result.mismatches).to.deep.equal([]);
+    expect(failed(result.checks)).to.deep.equal([]);
+  });
+
   it("helpers: integer env values, bounded concurrency, log chunk guard, code classification", async function () {
     expect(intFromEnv("LOG_CHUNK", undefined, 2000, 1)).to.equal(2000);
     expect(intFromEnv("LOG_CHUNK", " 50 ", 2000, 1)).to.equal(50);
