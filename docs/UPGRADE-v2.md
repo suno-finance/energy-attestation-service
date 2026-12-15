@@ -250,7 +250,15 @@ The upgrade is a single call on the **proxy** from the registry owner:
 
 **Source.** "This commit" means the git commit that contains this version of the document: build, deploy, dry-run
 and verify from that same checkout, and record its hash (`git rev-parse HEAD`, also printed by the deploy script)
-in the upgrade record. No tag is created by this repository. All signatures, selectors and topics are in
+in the upgrade record. No tag is created by this repository.
+
+<a id="upgrade-record"></a>**Upgrade record.** The owner's archive of one network's upgrade: the step-1 snapshot file,
+the source commit, the v2 implementation address and its deploy transaction (step 2), the dry-run output (step 3),
+the upgrade transaction hash (step 5) and the step-6 output. This repository has no file for it; where it is kept is
+the owner's decision. `deployment-addresses.json` keeps `registryImpl` = the v1 implementation of the original
+deployment: the deploy script does not update it, and whether to update it after step 6 is the owner's decision.
+Integrators take the current implementation from the proxy itself (EIP-1967 slot, or the last `Upgraded` log),
+never from a document. All signatures, selectors and topics are in
 [docs/ABI.md](ABI.md) (generated from the compiled contracts; `abi/*.json` are the full ABIs).
 
 **Order across networks.** Amoy first (rehearsal of every step below), then Celo, then Polygon. Before moving to the
@@ -262,6 +270,15 @@ entirely by v2, depending on its position relative to that transaction. The reso
 the same signatures on both (section 1, "Unchanged"), v2 handles units recorded by v1 (legacy fallback) and the
 storage layout is compatible (section 2). An attestation in the same block before the upgrade is a v1 unit; one after
 it is a v2 unit.
+
+**Owner account: Safe before or after.** The choice is the owner's; what the contracts allow:
+- The **registry owner** is `Ownable2Step` in v1 and v2: `transferOwnership(<Safe>)` from the current owner, then
+  `acceptOwnership()` sent by the Safe. Done before step 5, the Safe sends the upgrade; done after, the EOA does.
+  Either way, a pending proposal survives the upgrade (step 1 prints it).
+- The **energy type admin** is one-step in v1: `transferEnergyTypeAdmin(<new>)` moves the role at once, with no
+  accept, so a wrong address loses it. In v2 it is two-step (`acceptEnergyTypeAdmin()` by the new admin). Moving
+  it after the upgrade gets the accept step.
+- The **resolver owner** is `Ownable2Step` and is not affected by the registry upgrade.
 
 **Keys.** Only steps 2 and 5 sign (step 2 through `--network`, which needs both `PRIVATE_KEY_*` variables to resolve). Steps 0, 1, 3 and 6 read the chain through an RPC URL and use no key: run them
 without `--network`, and leave `PRIVATE_KEY_DEPLOYER` / `PRIVATE_KEY_WATCHER` unset (Hardhat resolves those
@@ -355,14 +372,23 @@ configuration variables only for `--network amoy|celo|polygon`).
    (exit code 0 if the covered IDs pass); rerun with the printed `MAX_IDS` (step 6 has no cap).
    Without `FORK_URL` it runs a self-contained local demo; without `NEW_IMPLEMENTATION` it deploys an
    implementation on the fork only and the printed calldata is illustrative.
+   The fork starts at the latest block of `FORK_URL` when the script starts (no pinned block). Run it shortly
+   before step 5, and again if the owner, the resolver authorization or the implementation changes in between.
 4. **Compare** the dry-run `data` with `upgradeToAndCall(<implementation from step 2>, 0x)` and the `to` with the
    proxy of the table above. Selector `0x4f1ef286`.
 5. **Send the transaction** from the owner: with an EOA, call `upgradeToAndCall(newImplementation, "0x")`
-   on the proxy; with a Safe, use the Transaction Builder with `to` = proxy, `value` = 0 and the printed `data`
+   on the proxy, e.g. on the explorer's "Write as Proxy" tab (connect the owner wallet; `newImplementation` = the
+   step-2 address, `data` = `0x`) or with Foundry,
+   `cast send <proxy> "upgradeToAndCall(address,bytes)" <implementation> 0x --rpc-url <rpc>` plus the signer
+   option of your wallet (e.g. `--ledger`); compare the calldata the wallet shows with the dry-run `data`. With a Safe, use the Transaction Builder with `to` = proxy, `value` = 0 and the printed `data`
    (or the contract method `upgradeToAndCall` with `newImplementation` and `data = 0x`). Compare the
    calldata the Safe shows with the dry-run output before signing. Behind a timelock, schedule and execute the same
    call (see the trust model above).
-6. **Verify (read-only, no key)** against the step-1 snapshot:
+6. **Verify (read-only, no key)** against the step-1 snapshot. Start it only once the step-5 transaction has at
+   least `CONFIRMATIONS` confirmations (default 32 blocks: about 1 minute on Polygon, about 32 seconds on Celo):
+   verify reads at latest − `CONFIRMATIONS`, so earlier it still sees v1 and fails the implementation and `Upgraded`
+   checks. That failure is not a reason to roll back; wait and rerun. `CONFIRMATIONS` can be lowered, at the risk
+   of verifying a block that a reorg later replaces.
 
    ```bash
    MODE=verify RPC_URL=<rpc url> SNAPSHOT_FILE=<file from step 1> NEW_IMPLEMENTATION=<implementation> \
@@ -484,7 +510,10 @@ only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips t
   on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team); only the current pending owner/admin is indexed, not proposal history. Its handlers also index v1 history correctly (v1 events keep their signatures; `subgraph/tests/` replays real Polygon events recorded under v1), so deploy and sync it **before** the on-chain upgrade of each network: it then follows the upgrade without a gap. A v1 subgraph left running after the upgrade ignores the new events (suspensions, proposals). Deploying needs `GRAPH_DEPLOY_KEY` of the Studio account that owns the three subgraphs (README, "Subgraph development"). Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
   "Suspension and global totals"). The version label stays 0.0.6 (never deployed) and ships with the v2 handlers.
 - **SDK**: the one-step transfer calls now only propose; add the accept calls, the new views, events and errors, and
-  drop `EnergyRevoked`.
+  drop `EnergyRevoked`. During the rollout one network can run v2 while another still runs v1; neither contract
+  has a version view, so detect v2 per network by calling a v2-only view on the proxy (README,
+  [Independent indexers](../README.md#independent-indexers), "Implementation in effect") and treat only a
+  missing-function revert as v1.
 - **Resolver**: unchanged. Its runtime bytecode is identical to the deployed one; `IEnergyRegistry.sol` gained
   `getProjectContext` and NatSpec, so compiling the resolver from this tree yields a different metadata hash — verify
   the deployed resolver from the commit it was deployed from.
