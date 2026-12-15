@@ -389,15 +389,20 @@ configuration variables only for `--network amoy|celo|polygon`).
    expected, but a recorded value must be what the snapshot plus the events produce, so a storage change without
    its event fails. After the upgrade it also reads back the attestation storage the window's events wrote:
    `getReplacementUID(oldUid)` = `newUid` for every `EnergyReplaced` (also for UIDs older than the snapshot),
-   `getAttestedPeriodStartUID` = the last UID the events put at each period start they touched, and
-   `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and replacement after the upgrade.
-   An event that disagrees with the expected state fails the run.
+   `getAttestedPeriodStartUID` = the last UID the events put at each period start they touched and
+   `getAttestedPeriodUID(p, from, to)` = that UID for its period (for v1 units this reads the legacy period map),
+   `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and replacement after the upgrade,
+   `hasAttestationRecord(uid)` = false for every UID of the window that v2 never recorded (attested before the
+   upgrade, or replaced without being attested after it), and `getReplacementUID(uid)` = `0x0` for every UID
+   attested in the window and not replaced in it. An event that disagrees with the expected state fails the run.
 
    What it does **not** detect: attester rights of addresses that are not probes (step 1; none by default);
    `isAuthorizedResolver` of resolvers other than those in the snapshot; attestation storage that no event of the
    window wrote, apart from the optional `KNOWN_ATTESTATION` checks; the project, period and energy of a UID
    attested before the snapshot (the snapshot has no per-UID values; the contract still requires the replaced UID
-   to be the current one); who sent each transaction (events carry no `msg.sender`, so a forged owner, admin or
+   to be the current one), so the `oldEnergyWh` a replacement of such a UID subtracts is trusted as emitted: a v2
+   record forged on it is caught by the `hasAttestationRecord` check only if it is still there at the verification
+   block; storage at ids at or above `getNextWatcherId()` / `getNextProjectId()` (never read); who sent each transaction (events carry no `msg.sender`, so a forged owner, admin or
    watcher owner that acts and is restored before the verification block is not seen); a forged value that a later
    event overwrites without stating the previous one (metadata URI, resolver authorization, a v1
    `EnergyTypeRegistered` over a registered type). Then it runs the v2 checks of section 4; if a v2 view reverts (for example
@@ -430,9 +435,10 @@ compare).
   `hasAttestationRecord(uid)` = false (v1 attestations have no record). The dry run uses the attestation it
   created under v1 on the fork, plus `KNOWN_ATTESTATION` when given.
 - `MODE=verify` only, for the attestations of the window: `getReplacementUID(oldUid)` = `newUid` for every
-  `EnergyReplaced`, `getAttestedPeriodStartUID(p, from)` = the last UID the events put there, and
-  `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and replacement after the upgrade
-  (the dry run checks its own new attestation and replacement in its end-to-end step).
+  `EnergyReplaced`, `getAttestedPeriodStartUID(p, from)` and `getAttestedPeriodUID(p, from, to)` = the last UID
+  the events put there, `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and
+  replacement after the upgrade, no record for the window's UIDs v2 never recorded, and no replacement link on the
+  window's UIDs that were not replaced (the dry run checks its own new attestation and replacement in its end-to-end step).
 - For project IDs 1–`MAX_IDS`: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
 - New views answer, with the fresh-state values: `isWatcherSuspended(w)` = false, `getPendingWatcherOwner(w)` =
   `0x0` (the dry run checks watcher 1; `MODE=verify` checks every watcher), `getPendingEnergyTypeAdmin()` = `0x0`,
