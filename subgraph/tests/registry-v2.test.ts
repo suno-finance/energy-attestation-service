@@ -21,7 +21,9 @@ import {
   replaceRaw,
   setupProject,
   suspend,
-  transferProject,
+  projectTransferCancelled,
+  projectTransferProposed,
+  projectTransferred,
   uid,
   unsuspend,
 } from "./utils";
@@ -226,7 +228,7 @@ describe("suspension and global totals", () => {
   });
 
   test("project transfer between active watchers keeps the globals and moves per-type figures", () => {
-    transferProject(1, 1, 2);
+    projectTransferred(1, 1, 2);
     assert.bigIntEquals(n(0), Watcher.load("1")!.totalGeneratedWh);
     assert.bigIntEquals(n(1400), Watcher.load("2")!.totalGeneratedWh);
     assert.i32Equals(0, Watcher.load("1")!.attestationCount);
@@ -251,7 +253,7 @@ describe("suspension edge cases", () => {
 
   test("self-transfer of a generator project leaves every figure unchanged", () => {
     seedSimple();
-    transferProject(1, 1, 1);
+    projectTransferred(1, 1, 1);
     let w = Watcher.load("1")!;
     assert.bigIntEquals(n(1000), w.totalGeneratedWh);
     assert.i32Equals(1, w.attestationCount);
@@ -263,7 +265,7 @@ describe("suspension edge cases", () => {
 
   test("self-transfer of a consumer project, then suspend and unsuspend, keeps the consumed total", () => {
     seedSimple();
-    transferProject(3, 3, 3);
+    projectTransferred(3, 3, 3);
     assert.bigIntEquals(n(250), Watcher.load("3")!.totalConsumedWh);
     assert.i32Equals(1, Watcher.load("3")!.projectCount);
     suspend(3, "a");
@@ -303,7 +305,7 @@ describe("suspension edge cases", () => {
     seedSimple();
     suspend(2, "a");
     assert.bigIntEquals(n(1000), protocol().totalGeneratedWh);
-    transferProject(1, 1, 2);
+    projectTransferred(1, 1, 2);
     // the project left an active watcher for a suspended one: its Wh leave the globals
     assert.bigIntEquals(n(0), protocol().totalGeneratedWh);
     assert.bigIntEquals(n(0), solar().totalGeneratedWh);
@@ -317,7 +319,7 @@ describe("suspension edge cases", () => {
   test("defensive path: a transfer event from a suspended watcher to an active one", () => {
     seedSimple();
     suspend(1, "a");
-    transferProject(1, 1, 2);
+    projectTransferred(1, 1, 2);
     // the project joined an active watcher: its Wh enter the globals again
     assert.bigIntEquals(n(1000), protocol().totalGeneratedWh);
     assert.bigIntEquals(n(0), Watcher.load("1")!.totalGeneratedWh);
@@ -325,6 +327,47 @@ describe("suspension edge cases", () => {
     unsuspend(1);
     assert.bigIntEquals(n(1000), protocol().totalGeneratedWh);
     assert.i32Equals(2, protocol().totalAttestations);
+  });
+});
+
+describe("two-step project transfer (v2)", () => {
+  beforeEach(() => {
+    clearStore();
+    seedSimple();
+  });
+
+  test("a proposal sets pendingTransferTo without moving the project; a new one overwrites it", () => {
+    projectTransferProposed(1, 1, 2);
+    let p = Project.load("1")!;
+    assert.stringEquals("2", p.pendingTransferTo!);
+    assert.stringEquals("1", p.watcher);
+    assert.bigIntEquals(n(1000), Watcher.load("1")!.totalGeneratedWh);
+    projectTransferProposed(1, 1, 3);
+    assert.stringEquals("3", Project.load("1")!.pendingTransferTo!);
+  });
+
+  test("acceptance (ProjectTransferred) moves the project and clears the proposal", () => {
+    projectTransferProposed(1, 1, 2);
+    projectTransferred(1, 1, 2);
+    let p = Project.load("1")!;
+    assert.assertTrue(p.pendingTransferTo === null);
+    assert.stringEquals("2", p.watcher);
+    assert.bigIntEquals(n(1000), Watcher.load("2")!.totalGeneratedWh);
+  });
+
+  test("cancellation clears the proposal and moves nothing", () => {
+    projectTransferProposed(1, 1, 2);
+    projectTransferCancelled(1, 1, 2);
+    let p = Project.load("1")!;
+    assert.assertTrue(p.pendingTransferTo === null);
+    assert.stringEquals("1", p.watcher);
+    assert.bigIntEquals(n(0), Watcher.load("2")!.totalGeneratedWh);
+  });
+
+  test("proposals for an unknown project are ignored", () => {
+    projectTransferProposed(99, 1, 2);
+    projectTransferCancelled(99, 1, 2);
+    assert.assertTrue(Project.load("99") == null);
   });
 });
 

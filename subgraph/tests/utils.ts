@@ -7,6 +7,8 @@ import {
   EnergyTypeAdminTransferStarted,
   EnergyTypeRegistered,
   ProjectRegistered,
+  ProjectTransferCancelled,
+  ProjectTransferProposed,
   ProjectTransferred,
   WatcherOwnershipTransferred,
   WatcherOwnershipTransferStarted,
@@ -21,6 +23,8 @@ import {
   handleEnergyTypeAdminTransferStarted,
   handleEnergyTypeRegistered,
   handleProjectRegistered,
+  handleProjectTransferCancelled,
+  handleProjectTransferProposed,
   handleProjectTransferred,
   handleWatcherOwnershipTransferred,
   handleWatcherOwnershipTransferStarted,
@@ -208,12 +212,29 @@ export function registerProject(projectId: i32, watcherId: i32, energyType: i32)
   handleProjectRegistered(p);
 }
 
-export function transferProject(projectId: i32, fromWatcherId: i32, toWatcherId: i32): void {
-  let ev = changetype<ProjectTransferred>(mockEvent());
+function projectTransferParams(ev: ethereum.Event, projectId: i32, fromWatcherId: i32, toWatcherId: i32): void {
   ev.parameters.push(param("projectId", u(projectId)));
   ev.parameters.push(param("fromWatcherId", u(fromWatcherId)));
   ev.parameters.push(param("toWatcherId", u(toWatcherId)));
+}
+
+// ProjectTransferred: emitted by acceptProjectTransfer (v2) or the one-step transferProject (v1)
+export function projectTransferred(projectId: i32, fromWatcherId: i32, toWatcherId: i32): void {
+  let ev = changetype<ProjectTransferred>(mockEvent());
+  projectTransferParams(ev, projectId, fromWatcherId, toWatcherId);
   handleProjectTransferred(ev);
+}
+
+export function projectTransferProposed(projectId: i32, fromWatcherId: i32, toWatcherId: i32): void {
+  let ev = changetype<ProjectTransferProposed>(mockEvent());
+  projectTransferParams(ev, projectId, fromWatcherId, toWatcherId);
+  handleProjectTransferProposed(ev);
+}
+
+export function projectTransferCancelled(projectId: i32, fromWatcherId: i32, toWatcherId: i32): void {
+  let ev = changetype<ProjectTransferCancelled>(mockEvent());
+  projectTransferParams(ev, projectId, fromWatcherId, toWatcherId);
+  handleProjectTransferCancelled(ev);
 }
 
 export function suspend(watcherId: i32, reason: string): void {

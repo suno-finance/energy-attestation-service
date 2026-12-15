@@ -15,6 +15,8 @@ import {
   ProjectRegistered,
   ProjectDeregistered,
   ProjectTransferred,
+  ProjectTransferProposed,
+  ProjectTransferCancelled,
   ProjectMetadataURISet,
   AttesterAdded,
   AttesterRemoved,
@@ -260,6 +262,7 @@ export function handleProjectRegistered(event: ProjectRegistered): void {
   project.attestationCount = 0;
   project.createdAt = event.block.timestamp;
   project.createdAtBlock = event.block.number;
+  project.pendingTransferTo = null;
   // energyType=0 means consumer (no generation source) — leave null
   project.energyType = event.params.energyType != 0
     ? event.params.energyType.toString()
@@ -313,6 +316,24 @@ export function handleProjectTransferred(event: ProjectTransferred): void {
   }
 
   project.watcher = toWatcherId;
+  // v2: emitted by acceptProjectTransfer, which clears the proposal (v1's one-step transfer had none)
+  project.pendingTransferTo = null;
+  project.save();
+}
+
+// v2: proposeProjectTransfer only proposes; the project moves on acceptProjectTransfer
+// (ProjectTransferred). A new proposal overwrites the previous one on-chain, so it does here.
+export function handleProjectTransferProposed(event: ProjectTransferProposed): void {
+  let project = Project.load(event.params.projectId.toString());
+  if (project == null) return;
+  project.pendingTransferTo = event.params.toWatcherId.toString();
+  project.save();
+}
+
+export function handleProjectTransferCancelled(event: ProjectTransferCancelled): void {
+  let project = Project.load(event.params.projectId.toString());
+  if (project == null) return;
+  project.pendingTransferTo = null;
   project.save();
 }
 

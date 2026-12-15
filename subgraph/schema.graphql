@@ -98,6 +98,7 @@ type Project @entity(immutable: false) {
   attestationCount: Int!
   createdAt: BigInt!
   createdAtBlock: BigInt!
+  pendingTransferTo: Watcher       # target of the pending proposeProjectTransfer; null once accepted or cancelled (v2)
 }
 
 type EnergyAttestation @entity(immutable: false) {
