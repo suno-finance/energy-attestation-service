@@ -86,9 +86,12 @@ resolver wrote one. If one exists, it cannot be replaced after the upgrade: the 
 with `InvalidPeriod(from, to)`. The pre-upgrade check in section 3 finds them.
 
 **Replacements.** The old UID must be the current attestation of exactly `(projectId, from, to)`, otherwise
-`AttestationNotFound(oldUid)` (a zero `oldUid` is also rejected; v1 accepted it from a resolver on a free
-period, once per registry: it then sets `getReplacementUID(0x0)`, so a second one reverts; such a unit has only an
-`EnergyReplaced` event and does not move the chain tip). The accumulators subtract the **stored** `energyWh` of the old UID. For attestations recorded by v1
+`AttestationNotFound(oldUid)` (a zero `oldUid` is also rejected). v1 accepted a zero `oldUid` from a directly authorized resolver for any
+`(project, from, to)` whose current UID in its period map was `0x0` (never attested, or replaced by `0x0`). After one
+with a non-zero `newUid`, `getReplacementUID(0x0)` is set and later zero-`oldUid` replacements revert; a `0x0 → 0x0`
+replacement leaves it unset (v1 has no `ReplacementUidEqualsOld`), so it can repeat, each time adding
+`newEnergyWh − oldEnergyWh` to the totals without any unit. Such writes have only an `EnergyReplaced` event and do not
+move the chain tip. The accumulators subtract the **stored** `energyWh` of the old UID. For attestations recorded by v1
 (no record) the registry falls back to the `oldEnergyWh` argument supplied by the resolver — the sum of the
 old attestation's readings as decoded from EAS. There is no backfill of v1 records. `EnergyReplaced.oldEnergyWh`
 is always the value actually subtracted. The new UID gets its record. `AttestationAlreadyReplaced` is unchanged.
@@ -220,7 +223,8 @@ Where the net deltas come from:
 - **New attestation, about +2.6k.** The record write (one cold `SSTORE`, 22,100) replaces v1's period-map read
   and write (2,100 + 20,000), so the storage swap itself is neutral. The rest is the suspension check (one cold
   `SLOAD`, 2,100, measured from the opcode trace), the registered-project guard (about 100: same slot as the
-  project's other fields) and the uint192 bound plus the record write guards (about 150 for the three together:
+  project's other fields) and the uint192 bound plus the three record write guards (period, zero UID, UID reuse; about 150 for the four
+  together:
   the UID-reuse check reads the slot that is written next, so the cold-access surcharge only moves from the
   `SSTORE` to the `SLOAD`). Those items add up to about 2,350; the remaining ~285 of the measured 2,635 is not
   attributed to a single item (the extra code's stack, jump and dispatch work).
@@ -290,7 +294,12 @@ it is a v2 unit.
 
 **Keys.** Only steps 2 and 5 sign (step 2 through `--network`, which needs both `PRIVATE_KEY_*` variables to resolve). Steps 0, 1, 3 and 6 read the chain through an RPC URL and use no key: run them
 without `--network`, and leave `PRIVATE_KEY_DEPLOYER` / `PRIVATE_KEY_WATCHER` unset (Hardhat resolves those
-configuration variables only for `--network amoy|celo|polygon`).
+configuration variables only for `--network amoy|celo|polygon`, and then both of them, on the connection's first
+request, even if only one signs). With `--network`, the RPC endpoint is fixed in `hardhat.config.ts` (no variable
+overrides it): Amoy `https://rpc-amoy.polygon.technology` (gas price fixed at 30 gwei), Celo `https://forno.celo.org`,
+Polygon `https://polygon-bor-rpc.publicnode.com`. To use another endpoint for step 2, change `url` in
+`hardhat.config.ts` locally (step 2 then refuses a dirty tree unless on Amoy with `ALLOW_DIRTY=1`, so commit it or
+deploy from a clean checkout that has it).
 
 **One RPC is trusted.** Steps 0, 1, 3 and 6 read through a single `RPC_URL` / `FORK_URL`; a wrong or malicious
 endpoint can show a consistent false state. For mainnet, repeat step 1 and step 6 against a second, independent RPC
@@ -300,9 +309,12 @@ endpoint can show a consistent false state. For mainnet, repeat step 1 and step 
 working directory fills `process.env` (variables already set in the shell win). Two consequences for steps 0, 1, 3
 and 6: `PRIVATE_KEY_*` from `.env` end up in the environment, but nothing reads them without `--network`; and a
 leftover `REGISTRY_ADDRESS`, `RESOLVER_ADDRESS`, `EAS_ADDRESS` or `SCHEMA_UID` in `.env` (for example from Amoy)
-silently overrides the `deployment-addresses.json` defaults on another chain. Run these steps from a directory
-without `.env`, or pass every address explicitly on the command line, and check the proxy and chain id each script
-prints.
+silently overrides the `deployment-addresses.json` defaults on another chain, and so does any other variable these
+scripts read (`NEW_IMPLEMENTATION`, `SNAPSHOT_FILE`, `KNOWN_ATTESTATION`, `PROBE_ADDRESSES`, `PROBE_FROM_BLOCK`,
+`CONFIRMATIONS`, `LOG_CHUNK`, `CONCURRENCY`, `MAX_IDS`, `FORK_URL`, `RPC_URL`). The scripts must run from the
+repository root (they read `abi/` and `deployment-addresses.json` relative to it), which is where `.env` lives: move
+`.env` aside for these steps, or set every variable explicitly in the shell, and check the proxy and chain id each
+script prints.
 
 0. **Pre-upgrade check (read-only): legacy units with `toTimestamp <= fromTimestamp`.** First list every resolver
    the registry has ever authorized: the `ResolverAuthorized(resolver)` events of the proxy (block explorer
@@ -314,7 +326,8 @@ prints.
    repository's `EnergyAttestationResolver`), no such unit can exist and the check is done. Otherwise scan the proxy's `EnergyAttested` and `EnergyReplaced` events (a v1 replacement could create a unit,
    see "Replacements" in section 1) (or the
    subgraph's `energyAttestations { id fromTimestamp toTimestamp }`, paginated; The Graph cannot compare two
-   fields in a filter, so compare client-side; that list includes replacements, one entity per `newUid`) and list any with `toTimestamp <= fromTimestamp`. Such units cannot
+   fields in a filter, so compare client-side; that list includes replacements, but it keeps one entity per UID, so a
+   UID reused by a direct resolver shows only its last period: the event scan is authoritative) and list any with `toTimestamp <= fromTimestamp`. Such units cannot
    be replaced after the upgrade (see [Legacy units with an empty or inverted period](#legacy-inverted-periods)). What
    the contracts allow: leave them (they stay counted and stay current, but frozen), or, **before** the upgrade, have
    the same directly authorized resolver replace them under v1 (same period; v1 has no `InvalidPeriod` check) with
@@ -340,7 +353,9 @@ prints.
    tracks `isAuthorizedResolver` for it alone. If step 0 found other resolvers that are still authorized, read
    `isAuthorizedResolver(<address>)` for each by hand before step 5 and after step 6. Attester sets cannot be enumerated by a view, so attester rights are recorded, and compared in step 6,
    **only for probe addresses**, and there are none by default: without probes attester storage is not checked
-   at all (the script prints a `WARNING`). Pass the known attesters as `PROBE_ADDRESSES=0xA,0xB`, or set
+   at all (the script prints a `WARNING`). `MODE=snapshot` exits 0 once the file is written, whatever the
+   implementation is (a non-baseline implementation is only printed: reading it and stopping is up to you); 2 on a
+   usage, configuration or RPC error. Pass the known attesters as `PROBE_ADDRESSES=0xA,0xB`, or set
    `PROBE_FROM_BLOCK=<proxy deployment block>` to derive the probes from every `AttesterAdded` /
    `WatcherAttesterAdded` event from that block up to the snapshot block (merged with `PROBE_ADDRESSES`; it scans
    logs in `LOG_CHUNK` blocks). Keep the file with the [upgrade record](#upgrade-record). Its shape:
@@ -354,7 +369,7 @@ prints.
    before step 5; activity in between is expected and handled in step 6.
 
    Every read is pinned to that block and runs `CONCURRENCY` calls in parallel (default 8). A full node keeps the
-   state of only the newest ~128 blocks (about 4 minutes on Polygon, about 2 minutes on Celo); if the RPC answers
+   state of only the newest ~128 blocks (about 4 minutes on Polygon and Amoy, about 2 minutes on Celo); if the RPC answers
    "missing trie node" / "header not found", or the registry is large, use an archive RPC.
 2. **Deploy the v2 implementation** from any funded account (the implementation is inert: its constructor
    calls `_disableInitializers()` and anyone deploying it gains no rights):
@@ -402,13 +417,16 @@ prints.
    (the uid is compared case-insensitively). The before/after comparison covers watcher and project IDs
    1–`MAX_IDS` (default 200); when more exist, the script prints a `WARNING` naming the skipped range and the
    `MAX_IDS` value that covers all, and the affected check labels say `SOME IDS SKIPPED`. That is not a failure
-   (exit code 0 if the covered IDs pass); rerun with the printed `MAX_IDS` (step 6 has no cap).
+   (exit code 0 if the covered IDs pass); rerun with the printed `MAX_IDS` (step 6 has no cap; the `MAX_IDS` bounds
+   in section 4 apply to the dry run only).
    Without `FORK_URL` it runs a self-contained local demo; without `NEW_IMPLEMENTATION` it deploys an
    implementation on the fork only and the printed calldata is illustrative.
    The fork starts at the latest block of `FORK_URL` when the script starts (no pinned block). If the real resolver
-   is paused or not authorized, the end-to-end v1 attestation on the fork fails and the script exits 1: that
-   reflects the network's state, not the implementation. Whether to fix that state first or accept the other checks
-   (bytecode, calldata, section 4) is the owner's decision. Run it shortly
+   is paused or not authorized, the v1 attestation on the fork reverts before the simulated upgrade, and the script
+   stops with exit 1: only the implementation checks (code, `proxiableUUID`, bytecode) and the printed transaction
+   exist at that point; the simulated upgrade and every section-4 check never ran. That reflects the network's
+   state, not the implementation, but the dry run is incomplete: get the resolver working (unpaused and authorized;
+   the owners' call) and run it again before step 5. Run it shortly
    before step 5, and again if the owner, the resolver authorization or the implementation changes in between.
 4. **Compare** the dry-run `data` with `upgradeToAndCall(<implementation from step 2>, 0x)` and the `to` with the
    proxy of the table above. Selector `0x4f1ef286`.
@@ -421,7 +439,7 @@ prints.
    calldata the Safe shows with the dry-run output before signing. Behind a timelock, schedule and execute the same
    call (see the trust model above).
 6. **Verify (read-only, no key)** against the step-1 snapshot. Start it only once the step-5 transaction has at
-   least `CONFIRMATIONS` confirmations (default 32 blocks: about 1 minute on Polygon, about 32 seconds on Celo):
+   least `CONFIRMATIONS` confirmations (default 32 blocks: about 1 minute on Polygon and Amoy, about 32 seconds on Celo):
    verify reads at latest − `CONFIRMATIONS`, so earlier it still sees v1 and fails the implementation and `Upgraded`
    checks. That failure is not a reason to roll back; wait and rerun. `CONFIRMATIONS` can be lowered, at the risk
    of verifying a block that a reorg later replaces.
@@ -543,17 +561,28 @@ compare).
   through EAS must succeed.
 - **Upgrading to v2 again after a rollback revives slots 22–25.** Stale pending proposals become acceptable again
   (a pending watcher owner or energy type admin can take the role even if v1 moved it one-step in the meantime),
-  suspension flags apply again with no new `WatcherSuspended` event (the subgraph does not see them), and a watcher
-  suspended before the rollback may have attested under v1. v1 has no views for these slots, so read them before the
+  and a suspension flag applies again. The flag can only come from a v2 `suspendWatcher`, whose `WatcherSuspended`
+  was indexed, and v1 cannot emit `WatcherUnsuspended`, so after the re-upgrade the subgraph and the chain agree that
+  the watcher is suspended. They diverge during the rollback window: v1 does not enforce the suspension, so the
+  watcher may attest, and the subgraph, which still shows it suspended, keeps those attestations out of its global
+  totals. v1 has no views for these slots, so read them before the
   re-upgrade with `eth_getStorageAt(proxy, slot)`: slot 25 is `_pendingEnergyTypeAdmin` (the address in the low 20
   bytes); for each watcher id `w`, `keccak256(abi.encode(uint64 w, uint256 24))` is its pending owner and
   `keccak256(abi.encode(uint64 w, uint256 23))` its suspension flag (non-zero = suspended). Right after the
   re-upgrade, in the same block if you can (e.g. one Safe batch), neutralize what you found: a pending proposal by
   proposing the current holder's own address (`transferWatcherOwnership(w, <current owner>)` from the watcher owner,
-  `transferEnergyTypeAdmin(<current admin>)` from the admin), a stale suspension with `unsuspendWatcher(w)` (owner;
-  it emits `WatcherUnsuspended`). Then confirm with `getPendingWatcherOwner`, `getPendingEnergyTypeAdmin` and
+  `transferEnergyTypeAdmin(<current admin>)` from the admin), a suspension you no longer want with `unsuspendWatcher(w)`
+  (owner; it emits `WatcherUnsuspended`). Then confirm with `getPendingWatcherOwner`, `getPendingEnergyTypeAdmin` and
   `isWatcherSuspended`. A same-block batch needs every holder in it; otherwise a stale pending address has the time
   between the two transactions to accept.
+- **Verifying a re-upgrade.** Repeat section 3 from step 0, with a fresh step-1 snapshot taken on the rolled-back v1
+  proxy, then steps 2–6. `MODE=verify` cannot pass cleanly while a slot-23 suspension flag is set: the snapshot
+  cannot record it (v1 has no view for it), so the replay starts with no suspended watcher. Left alone, the flag fails
+  the `isWatcherSuspended` check; cleared with `unsuspendWatcher`, the `WatcherUnsuspended` event fails the replay
+  ("unsuspend needs a suspended watcher"). Neither failure means anything else is wrong: accept exactly those lines,
+  for exactly the watchers whose slot 23 you read as set before the re-upgrade, and require every other check to
+  pass. Neutralized pending proposals verify cleanly (the replay expects the current holder as pending). This is a
+  limit of the tool, not of the upgrade.
 
 ## 6. Development dependency
 
@@ -574,8 +603,9 @@ only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips t
   registry version), so detect v2 per network by calling a v2-only view on the proxy (README,
   [Independent indexers](../README.md#independent-indexers), "Implementation in effect") and treat only a
   missing-function revert as v1.
-- **Resolver**: unchanged. Its runtime bytecode is identical to the deployed one; `IEnergyRegistry.sol` gained
-  `getProjectContext` and NatSpec, so compiling the resolver from this tree yields a different metadata hash — verify
+- **Resolver**: unchanged. Compiled from this tree, its runtime bytecode equals the build of `e7f77d0` except the
+  trailing CBOR metadata (checked by compiling both); immutables (the EAS and registry addresses) are set at deploy.
+  `IEnergyRegistry.sol` gained `getProjectContext` and NatSpec, so the metadata hash differs — verify
   the deployed resolver from the commit it was deployed from. The repository does not record that commit. What git
   shows: the resolver source (and `IEnergyRegistry.sol`) last changed before the deployments (`deployedAt`
   2026-03-31 / 2026-04-01) in `6f4596a` (2026-03-30), and is identical at `e7f77d0`, the v1 registry baseline; the
