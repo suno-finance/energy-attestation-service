@@ -168,6 +168,15 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
     expect(failed(checks)[0]).to.match(/^no Initialized event .*found 1/);
   });
 
+  it("an implementation without the v2 views fails the checks instead of aborting the run", async function () {
+    const { connection, stack, provider, before } = await v1WithActivity();
+    const other = await (await connection.ethers.getContractFactory("EnergyRegistryV1")).deploy();
+    await stack.registry.upgradeToAndCall(await other.getAddress(), "0x");
+    const result = await verifyNow(provider, before);
+    expect(failed(result.checks)).to.have.length(1);
+    expect(failed(result.checks)[0]).to.match(/^v2 views answer on the new implementation \(a call failed: /);
+  });
+
   it("the resolver must be authorized at the upgrade block", async function () {
     const { connection, stack, provider, before } = await v1WithActivity();
     await stack.registry.deauthorizeResolver(before.meta.resolvers[0]);

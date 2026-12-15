@@ -502,7 +502,29 @@ export async function v2Checks(
   // Not upgraded (or upgraded more than once): the v2-only views below may revert or mislead; report the failure.
   if (impl === before.meta.implementation || ups.length !== 1) return checks;
 
-  const upgradeBlock = ups[0].blockNumber;
+  try {
+    await postUpgradeChecks(registry, call, before, after, replay, opts, checks, ups[0].blockNumber);
+  } catch (error) {
+    // A wrong implementation (e.g. without the v2 views) makes these calls revert: that is a failed check, not an
+    // RPC error. Anything else (transport, rate limit) still propagates and ends the run with exit code 2.
+    // ethers reports a revert as CALL_EXCEPTION; Hardhat's in-process network as "Transaction reverted: …".
+    const reverted = (error as { code?: string }).code === "CALL_EXCEPTION" || /revert/i.test((error as Error).message);
+    if (!reverted) throw error;
+    checks.push([`v2 views answer on the new implementation (a call failed: ${(error as Error).message.split("\n")[0]})`, false]);
+  }
+  return checks;
+}
+
+async function postUpgradeChecks(
+  registry: Contract,
+  call: (fn: string, ...args: unknown[]) => Promise<any>, // eslint-disable-line @typescript-eslint/no-explicit-any
+  before: Snapshot,
+  after: Snapshot,
+  replay: Replay,
+  opts: { knownAttestation?: { projectId: string; fromTimestamp: string; toTimestamp: string; uid: string } },
+  checks: Array<[string, boolean]>,
+  upgradeBlock: number
+): Promise<void> {
   for (const resolver of before.meta.resolvers) {
     const right = await registry.getFunction("isAuthorizedResolver").staticCall(resolver, { blockTag: upgradeBlock });
     checks.push([`isAuthorizedResolver(${resolver}) = true at the upgrade block ${upgradeBlock}`, right === true]);
@@ -543,7 +565,6 @@ export async function v2Checks(
     ]);
     checks.push(["KNOWN_ATTESTATION: hasAttestationRecord(uid) = false (v1 unit)", (await call("hasAttestationRecord", k.uid)) === false]);
   }
-  return checks;
 }
 
 export interface CodeCandidate {
