@@ -272,7 +272,8 @@ never from a document. All signatures, selectors and topics are in
 
 **Order across networks.** Amoy first (rehearsal of every step below), then Celo, then Polygon. Before moving to the
 next network, the previous one has passed step 6 and has recorded at least one regular attestation through EAS under
-v2. How long to wait between networks (the soak) is the owner's decision. On a network with little traffic
+v2. Before step 5 on each network, the v2 subgraph version (`v0.0.6`) is deployed and synced (section 7). How long
+to wait between networks (the soak) is the owner's decision. On a network with little traffic
 (Amoy, possibly Celo) that attestation may not come by itself: any authorized attester of any project can make one,
 or the owner can register a dedicated watcher and project for it, which stays in the registry permanently (there is
 no deletion; deregistration keeps it; a 0 Wh attestation is valid and adds nothing to totals). Which to use is the owner's decision.
@@ -302,8 +303,15 @@ Polygon `https://polygon-bor-rpc.publicnode.com`. To use another endpoint for st
 deploy from a clean checkout that has it).
 
 **One RPC is trusted.** Steps 0, 1, 3 and 6 read through a single `RPC_URL` / `FORK_URL`; a wrong or malicious
-endpoint can show a consistent false state. For mainnet, repeat step 1 and step 6 against a second, independent RPC
-(or check the implementation slot, owner and `Upgraded` log on the explorer) before trusting the result.
+endpoint can show a consistent false state. For mainnet, cross-check with a second, independent RPC (or check the
+implementation slot, owner and `Upgraded` log on the explorer). No variable pins the block (each run reads at its
+own latest − `CONFIRMATIONS`), so two snapshots usually land on different blocks and their `values` may differ by
+the events in between. Compare them with the tool instead: before step 5, run `MODE=verify` against the second RPC
+with the first RPC's snapshot file; its first two check lines (`every registry event … applied` and `every snapshot
+value equals the snapshot plus those events`) must be `[ok]`, while the implementation and `Upgraded` lines fail by
+design because nothing was upgraded yet (if the second RPC is behind the snapshot block, the run stops with exit 2:
+wait and rerun). After step 5, run step 6 once per RPC against that same snapshot file; both
+must pass. The first RPC's snapshot file is the one kept in the upgrade record.
 
 **`.env` is loaded by every `npx hardhat` command.** `hardhat.config.ts` imports `dotenv/config`, so a `.env` in the
 working directory fills `process.env` (variables already set in the shell win). Two consequences for steps 0, 1, 3
@@ -311,7 +319,7 @@ and 6: `PRIVATE_KEY_*` from `.env` end up in the environment, but nothing reads 
 leftover `REGISTRY_ADDRESS`, `RESOLVER_ADDRESS`, `EAS_ADDRESS` or `SCHEMA_UID` in `.env` (for example from Amoy)
 silently overrides the `deployment-addresses.json` defaults on another chain, and so does any other variable these
 scripts read (`NEW_IMPLEMENTATION`, `SNAPSHOT_FILE`, `KNOWN_ATTESTATION`, `PROBE_ADDRESSES`, `PROBE_FROM_BLOCK`,
-`CONFIRMATIONS`, `LOG_CHUNK`, `CONCURRENCY`, `MAX_IDS`, `FORK_URL`, `RPC_URL`). The scripts must run from the
+`MODE`, `CONFIRMATIONS`, `LOG_CHUNK`, `CONCURRENCY`, `MAX_IDS`, `FORK_URL`, `RPC_URL`). The scripts must run from the
 repository root (they read `abi/` and `deployment-addresses.json` relative to it), which is where `.env` lives: move
 `.env` aside for these steps, or set every variable explicitly in the shell, and check the proxy and chain id each
 script prints.
@@ -343,10 +351,20 @@ script prints.
    it): `owner()`, `pendingOwner()`, `getEnergyTypeAdmin()`, the next ids,
    `isAuthorizedResolver(<resolver>)`, every watcher and project (all IDs, no cap), energy types 0–255, and the
    EIP-1967 implementation slot, and writes `registry-snapshot-<chainId>-<block>.json` (or `SNAPSHOT_FILE`; the
-   default name is git-ignored, so step 2's clean-tree check still passes). It prints
+   default name, and any `registry-snapshot-*.json`, is git-ignored, so step 2's clean-tree check still passes; a
+   custom `SNAPSHOT_FILE` with another name inside the repository dirties the tree and step 2 refuses on Celo and
+   Polygon). It prints
    the **current implementation = ROLLBACK TARGET** and whether its code is the v1 baseline of this repository (if it
    is not, stop: the storage-layout proof and the dry-run comparison assume that baseline; find out what the proxy
-   runs before going on, on Amoy too), and the
+   runs before going on, on Amoy too). `meta.implementationCode` holds that result: the label of the first candidate
+   (v1 baseline = the compiled `contracts/test/EnergyRegistryV1.sol`, then v2 = `contracts/EnergyRegistry.sol` of
+   this commit) whose runtime code equals the implementation's `eth_getCode` once immutables and the trailing CBOR
+   metadata are zeroed on both sides (different lengths never match), or `none of: …` / `no code`. The metadata hash
+   (source path, contract names, NatSpec) therefore cannot cause a mismatch: `none of` means the executable code
+   differs (other source or compiler settings). What git shows about the deployed source: the registry source last
+   changed in `2912492` (2026-03-31 13:44 UTC) and is unchanged at `e7f77d0`; Polygon and Celo were deployed after it
+   (`deployedAt` 2026-04-01), Amoy before it (2026-03-31 00:23 UTC), so Amoy may run an earlier source and is the most
+   likely to print `none of`. The repository does not record the deploy commits. And the
    pending registry owner (a pending `transferOwnership` proposal survives the upgrade: if it is not intended, cancel it
    first with `transferOwnership(address(0))`, which OpenZeppelin `Ownable2Step` allows, or complete it). `REGISTRY_ADDRESS` / `RESOLVER_ADDRESS` default to `deployment-addresses.json` for the RPC's
    chain id. Only that one resolver is recorded (`meta.resolvers` holds it; the script takes no list), so step 6
@@ -423,8 +441,8 @@ script prints.
    implementation on the fork only and the printed calldata is illustrative.
    The fork starts at the latest block of `FORK_URL` when the script starts (no pinned block). If the real resolver
    is paused or not authorized, the v1 attestation on the fork reverts before the simulated upgrade, and the script
-   stops with exit 1: only the implementation checks (code, `proxiableUUID`, bytecode) and the printed transaction
-   exist at that point; the simulated upgrade and every section-4 check never ran. That reflects the network's
+   stops with exit 1: only the stack resolution, the code-presence checks of proxy, resolver and EAS, the
+   implementation checks (code, `proxiableUUID`, bytecode) and the printed transaction exist at that point; the simulated upgrade and every section-4 check never ran. That reflects the network's
    state, not the implementation, but the dry run is incomplete: get the resolver working (unpaused and authorized;
    the owners' call) and run it again before step 5. Run it shortly
    before step 5, and again if the owner, the resolver authorization or the implementation changes in between.
@@ -437,7 +455,10 @@ script prints.
    option of your wallet (e.g. `--ledger`); compare the calldata the wallet shows with the dry-run `data`. With a Safe, use the Transaction Builder with `to` = proxy, `value` = 0 and the printed `data`
    (or the contract method `upgradeToAndCall` with `newImplementation` and `data = 0x`). Compare the
    calldata the Safe shows with the dry-run output before signing. Behind a timelock, schedule and execute the same
-   call (see the trust model above).
+   call (see the trust model above). If the transaction reverts, nothing changed: `OwnableUnauthorizedAccount`
+   (not sent by the owner), `ERC1967InvalidImplementation` / `UUPSUnsupportedProxiableUUID` (the address is not a
+   UUPS implementation), `UUPSUnauthorizedCallContext` (sent to the implementation instead of the proxy),
+   `ERC1967NonPayable` (non-zero `value` with empty `data`). Fix the cause and send it again.
 6. **Verify (read-only, no key)** against the step-1 snapshot. Start it only once the step-5 transaction has at
    least `CONFIRMATIONS` confirmations (default 32 blocks: about 1 minute on Polygon and Amoy, about 32 seconds on Celo):
    verify reads at latest − `CONFIRMATIONS`, so earlier it still sees v1 and fails the implementation and `Upgraded`
@@ -560,7 +581,9 @@ compare).
   as the v1 baseline. The proxy's last `Upgraded` log must name that address, and the next regular attestation
   through EAS must succeed.
 - **Upgrading to v2 again after a rollback revives slots 22–25.** Stale pending proposals become acceptable again
-  (a pending watcher owner or energy type admin can take the role even if v1 moved it one-step in the meantime),
+  (a pending watcher owner or energy type admin can take the role even if v1 moved it one-step in the meantime; such
+  a v1 transfer also made the subgraph clear `Watcher.pendingOwner`, while the chain keeps the slot-24 address until
+  it is neutralized after the re-upgrade),
   and a suspension flag applies again. The flag can only come from a v2 `suspendWatcher`, whose `WatcherSuspended`
   was indexed, and v1 cannot emit `WatcherUnsuspended`, so after the re-upgrade the subgraph and the chain agree that
   the watcher is suspended. They diverge during the rollback window: v1 does not enforce the suspension, so the
@@ -576,13 +599,27 @@ compare).
   `isWatcherSuspended`. A same-block batch needs every holder in it; otherwise a stale pending address has the time
   between the two transactions to accept.
 - **Verifying a re-upgrade.** Repeat section 3 from step 0, with a fresh step-1 snapshot taken on the rolled-back v1
-  proxy, then steps 2–6. `MODE=verify` cannot pass cleanly while a slot-23 suspension flag is set: the snapshot
-  cannot record it (v1 has no view for it), so the replay starts with no suspended watcher. Left alone, the flag fails
-  the `isWatcherSuspended` check; cleared with `unsuspendWatcher`, the `WatcherUnsuspended` event fails the replay
-  ("unsuspend needs a suspended watcher"). Neither failure means anything else is wrong: accept exactly those lines,
-  for exactly the watchers whose slot 23 you read as set before the re-upgrade, and require every other check to
-  pass. Neutralized pending proposals verify cleanly (the replay expects the current holder as pending). This is a
-  limit of the tool, not of the upgrade.
+  proxy, then steps 2–6. Slots 22–25 that you read as set before the re-upgrade make some checks fail by design; the
+  tools cannot know them (v1 has no views for them). Accept exactly the entries below, for exactly the slots you read
+  as set, and require every other check to pass. This is a limit of the tools, not of the upgrade.
+  - **Step 3 (dry run).** Right after the simulated upgrade it checks watcher 1 and the admin with fixed expectations:
+    `[FAIL] isWatcherSuspended(1) = false` if watcher 1's slot 23 is set, `[FAIL] getPendingWatcherOwner(1) = 0x0`
+    if its slot 24 is set, `[FAIL] getPendingEnergyTypeAdmin() = 0x0` if slot 25 is set; the script then exits 1.
+    Neutralizing happens on the real chain after step 5, so these stay in the dry run.
+  - **Step 6, suspension (slot 23).** The replay starts with no suspended watcher. Left alone, the flag shows in the
+    single check line `isWatcherSuspended / getPendingWatcherOwner match the v2 events since the snapshot for every
+    watcher (false / 0x0 otherwise): …` as the entry `watcher W suspended=true`. Cleared with `unsuspendWatcher`, the
+    event fails the replay instead, as the entry `block N log M: WatcherUnsuspended watcher W but it is not suspended
+    in the expected state` inside the check line `every registry event in blocks … applied (…)`.
+  - **Step 6, pending proposals (slots 24, 25).** Neutralized by the current holder (watcher owner for slot 24,
+    energy type admin for slot 25; the registry owner cannot do it for them), they verify cleanly: the replay
+    expects the current holder as pending. Left alone, they fail as the entry `watcher W pending owner <address>` in
+    the same combined line, or as `getPendingEnergyTypeAdmin() = 0x0… (…; found <address>)`. Neutralize them before
+    running step 6. If the stale address accepted first, the replay reports `WatcherOwnershipTransferred watcher W to
+    <address> but the expected pending owner is 0x0…` or `EnergyTypeAdminTransferred to <address> but the expected
+    pending admin is 0x0…`: that is a takeover by a stale proposal, not a tool limit; never accept it.
+  - **`KNOWN_ATTESTATION`.** Use a v1-era attestation. One recorded in the first v2 period keeps its record in slot
+    22, so `hasAttestationRecord(uid) = false` fails for it.
 
 ## 6. Development dependency
 
