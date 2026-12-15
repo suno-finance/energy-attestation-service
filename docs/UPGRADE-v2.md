@@ -137,7 +137,8 @@ per-project attester list: the source owner can add attesters until the accept, 
 the target owner reviews them after accepting. Accept moves the totals and the project lists exactly as v1 did (swap-and-pop
 from the source, push onto the target) and clears the proposal; per-UID records, attested periods, the chain tip and
 per-project attesters belong to the project and are unaffected. New errors: `NoPendingProjectTransfer(projectId)`
-(accept or cancel without a proposal) and `StaleProjectTransfer(projectId)`: a proposal is bound to its source
+(accept or cancel without a proposal), `ProposalTargetMismatch(projectId, expectedToWatcherId, pendingToWatcherId)`
+(accept naming a target other than the pending one) and `StaleProjectTransfer(projectId)`: a proposal is bound to its source
 watcher and proposer, so accept reverts if the project is no longer under that watcher or the watcher's owner is no
 longer the proposer (for example after `acceptWatcherOwnership`, or after a v1 one-step transfer during a rollback,
 which does not touch slot 26). Cancel is allowed while either watcher is suspended and on a deregistered project;
