@@ -601,7 +601,8 @@ script prints.
    replacement of a recorded UID must end at its recorded `toTimestamp` and subtract its recorded `energyWh`, as the
    contract does. Such a UID outside the scan (introduced before `RECORDS_FROM_BLOCK`) fails the line
    `slot-22 record known from the snapshot for every UID older than the snapshot that the window replaced (N not
-   derivable, …: <uid>)`: check those UIDs by hand (`getAttestationRecord` at the snapshot block on an archive RPC).
+   derivable, …: <uid>)`: check those UIDs by hand (their slot 22 at the snapshot block on an archive RPC, see
+   section 5, "Verifying a re-upgrade").
    Without the scan a v1 snapshot checks such a UID for absence (right for a first upgrade) and a v2 snapshot cannot
    tell: that line then passes and lists them as not checked. An event that disagrees with the expected state fails
    the run.
@@ -779,9 +780,10 @@ compare).
     record (nothing to accept by hand), checks that every scanned record is unchanged, and checks a
     `KNOWN_ATTESTATION` from the scan against its exact record (v1-era or first-period alike). What can remain: a
     replaced UID introduced before `RECORDS_FROM_BLOCK` fails the `… (N not derivable, …: <uid>)` line; read its
-    `getAttestationRecord` at the snapshot block on an archive RPC (or slot `keccak256(abi.encode(uid, uint256 22))`
-    with `eth_getStorageAt`, `energyWh` in the high 24 bytes, `toTimestamp` in the low 8) and compare it with the
-    replacement's `oldEnergyWh` and period end. Without the scan the old behavior applies: such a UID is listed by
+    slot 22 at the snapshot block on an archive RPC: `eth_getStorageAt(proxy, keccak256(abi.encode(uid, uint256 22)),
+    <snapshot block>)` (`energyWh` in the high 24 bytes, `toTimestamp` in the low 8; the rolled-back v1 proxy has no
+    `getAttestationRecord`, a v2 proxy can answer it instead) and compare it with the replacement's `oldEnergyWh` and
+    period end (a zero word is a v1 unit: `oldEnergyWh` is the caller's value, as the contract trusts it). Without the scan the old behavior applies: such a UID is listed by
     `hasAttestationRecord(uid) = false for the N UID(s) of the window that v2 never recorded …: <uid>`, and a
     first-period `KNOWN_ATTESTATION` fails `hasAttestationRecord(uid) = false (v1 unit)`; rerunning step 1 is
     impossible after step 5, so take the scan.
