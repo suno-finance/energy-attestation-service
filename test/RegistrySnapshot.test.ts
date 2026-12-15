@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import hre from "hardhat";
 import type { NetworkConnection } from "hardhat/types/network.js";
 import { attest, deployStack, upgradeToV2 } from "./helpers.js";
+import { getStorageLayout, mappingSlot } from "./storageLayout.js";
 import {
   classifyImplementation,
   compareValues,
@@ -178,6 +179,124 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
     expect(failed(result.checks)[0]).to.match(/^isAuthorizedResolver\(.*\) = true at the upgrade block/);
   });
 
+  describe("regression: a forged slot followed by a legitimate event that hides it (each must FAIL verify)", function () {
+    // Each case forges one slot after the upgrade with hardhat_setStorageAt (no event), then sends the legitimate
+    // follow-up transaction whose event, applied blindly, would make the expected state equal the forged one.
+    async function forged(run: (ctx: Awaited<ReturnType<typeof v1WithActivity>> & { entry: (label: string) => { slot: bigint; offset: number } }) => Promise<void>) {
+      const ctx = await v1WithActivity();
+      await upgradeToV2(ctx.connection, ctx.stack);
+      const layout = await getStorageLayout(hre, "EnergyRegistry");
+      const entry = (label: string) => {
+        const e = layout.storage.find((x) => x.label === label)!;
+        return { slot: BigInt(e.slot), offset: e.offset };
+      };
+      await run({ ...ctx, entry });
+      return verifyNow(ctx.provider, ctx.before);
+    }
+    const addressWord = (word: string, address: string, offset = 0) => {
+      const hex = word.slice(2).padStart(64, "0");
+      const end = 64 - offset * 2;
+      return "0x" + hex.slice(0, end - 40) + address.slice(2).toLowerCase() + hex.slice(end);
+    };
+    const forgeAddress = async (c: { connection: NetworkConnection; provider: Provider; stack: { proxyAddress: string } }, slot: bigint, address: string, offset = 0) => {
+      const word = await c.provider.getStorage(c.stack.proxyAddress, slot);
+      await setStorage(c.connection, c.stack.proxyAddress, slot, addressWord(word, address, offset));
+    };
+    const expectFail = (result: Awaited<ReturnType<typeof verifyNow>>, pattern: RegExp) => {
+      const labels = failed(result.checks);
+      expect(labels.length, "verify must fail").to.be.greaterThan(0);
+      expect(labels.join("\n") + "\n" + result.replay.problems.join("\n")).to.match(pattern);
+    };
+
+    it("1: project watcherId forged, then the project is transferred", async function () {
+      const result = await forged(async (c) => {
+        const slot = mappingSlot("uint64", 2, c.entry("_projects").slot); // project 2 (watcher 2, consumer, no energy)
+        const word = (await c.provider.getStorage(c.stack.proxyAddress, slot)).slice(2);
+        await setStorage(c.connection, c.stack.proxyAddress, slot, "0x" + word.slice(0, 48) + "0000000000000001"); // watcherId 2 -> 1
+        await c.stack.registry.connect(c.stack.watcherOwner).transferProject(2, 1);
+      });
+      expectFail(result, /ProjectTransferred project 2 from watcher 1 but the expected watcher is 2/);
+    });
+
+    it("2: watcher owner forged, then the watcher is handed over", async function () {
+      const result = await forged(async (c) => {
+        const [x, y] = [c.stack.signers[12], c.stack.signers[13]];
+        await forgeAddress(c, mappingSlot("uint64", 1, c.entry("_watchers").slot), x.address);
+        await c.stack.registry.connect(x).transferWatcherOwnership(1, y.address);
+        await c.stack.registry.connect(y).acceptWatcherOwnership(1);
+      });
+      expectFail(result, /WatcherOwnershipTransferStarted watcher 1 by .* but the expected owner is/);
+    });
+
+    it("3: registry owner forged, then ownership is handed over", async function () {
+      const result = await forged(async (c) => {
+        const [x, y] = [c.stack.signers[12], c.stack.signers[13]];
+        await forgeAddress(c, 0n, x.address);
+        await c.stack.registry.connect(x).transferOwnership(y.address);
+        await c.stack.registry.connect(y).acceptOwnership();
+      });
+      expectFail(result, /OwnershipTransferStarted by .* but the expected owner is/);
+    });
+
+    it("4: energy type admin forged, then the role is handed over", async function () {
+      const result = await forged(async (c) => {
+        const [x, y] = [c.stack.signers[12], c.stack.signers[13]];
+        const e = c.entry("_energyTypeAdmin");
+        await forgeAddress(c, e.slot, x.address, e.offset);
+        await c.stack.registry.connect(x).transferEnergyTypeAdmin(y.address);
+        await c.stack.registry.connect(y).acceptEnergyTypeAdmin();
+      });
+      expectFail(result, /EnergyTypeAdminTransferStarted by .* but the expected admin is/);
+    });
+
+    it("5: pending watcher owner forged, then accepted", async function () {
+      const result = await forged(async (c) => {
+        const y = c.stack.signers[13];
+        await forgeAddress(c, mappingSlot("uint64", 1, c.entry("_pendingWatcherOwners").slot), y.address);
+        await c.stack.registry.connect(y).acceptWatcherOwnership(1);
+      });
+      expectFail(result, /WatcherOwnershipTransferred watcher 1 to .* but the expected pending owner is 0x0{40}/);
+    });
+
+    it("6: pending registry owner forged, then acceptOwnership", async function () {
+      const result = await forged(async (c) => {
+        const y = c.stack.signers[13];
+        await forgeAddress(c, 1n, y.address);
+        await c.stack.registry.connect(y).acceptOwnership();
+      });
+      expectFail(result, /OwnershipTransferred to .* but the expected pending owner is/);
+    });
+
+    it("7: pending energy type admin forged, then accepted", async function () {
+      const result = await forged(async (c) => {
+        const y = c.stack.signers[13];
+        const e = c.entry("_pendingEnergyTypeAdmin");
+        await forgeAddress(c, e.slot, y.address, e.offset);
+        await c.stack.registry.connect(y).acceptEnergyTypeAdmin();
+      });
+      expectFail(result, /EnergyTypeAdminTransferred to .* but the expected pending admin is 0x0{40}/);
+    });
+
+    it("8: suspension forged, then unsuspended", async function () {
+      const result = await forged(async (c) => {
+        await setStorage(c.connection, c.stack.proxyAddress, mappingSlot("uint64", 1, c.entry("_suspendedWatchers").slot), "0x" + "1".padStart(64, "0"));
+        await c.stack.registry.connect(c.stack.owner).unsuspendWatcher(1);
+      });
+      expectFail(result, /WatcherUnsuspended watcher 1 but it is not suspended in the expected state/);
+    });
+
+    it("9: v2 record energyWh forged (70 -> 1), then the attestation is replaced", async function () {
+      const result = await forged(async (c) => {
+        const { uid } = await attest(c.stack, c.stack.attester, 1, 1060, [70n]);
+        const slot = mappingSlot("bytes32", uid, c.entry("_attestationRecords").slot);
+        const word = (await c.provider.getStorage(c.stack.proxyAddress, slot)).slice(2);
+        await setStorage(c.connection, c.stack.proxyAddress, slot, "0x" + (1n).toString(16).padStart(48, "0") + word.slice(48)); // energyWh 70 -> 1
+        await attest(c.stack, c.stack.attester, 1, 1060, [80n], { refUID: uid });
+      });
+      expectFail(result, /EnergyReplaced of .* subtracts 1 Wh but that attestation recorded 70 Wh/);
+    });
+  });
+
   describe("replayEvents: each event changes exactly its fields", function () {
     const A = getAddress("0x" + "a1".repeat(20));
     const B = getAddress("0x" + "b2".repeat(20));
@@ -189,6 +308,7 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
         "watcher:2": { owner: B, registered: true, name: "W2", projects: [], generated: "0", consumed: "0", attesters: [false] },
         "project:1": { watcherId: "1", registered: true, energyType: "1", name: "P1", generated: "100", consumed: "0", lastTimestamp: "60", metadataURI: "", attesters: [false] },
         "project:2": { watcherId: "1", registered: true, energyType: "0", name: "P2", generated: "0", consumed: "7", lastTimestamp: "9", metadataURI: "", attesters: [false] },
+        "energyType:13": { registered: true, name: "h" },
         "energyType:14": { registered: false, name: "" },
       },
     });
@@ -216,15 +336,14 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       ["WatcherOwnershipTransferred", [2, B, A], [`watcher:2.owner: expected "${B}", found "${A}"`]],
       ["WatcherOwnershipTransferStarted", [2, B, A], []],
       ["WatcherSuspended", [1, "r"], []],
-      ["WatcherUnsuspended", [1], []],
       ["EnergyTypeAdminTransferStarted", [A, B], []],
       ["EnergyTypeAdminTransferred", [A, B], [`energyTypeAdmin: expected "${A}", found "${B}"`]],
       ["OwnershipTransferStarted", [A, B], [`pendingOwner: expected "${ZeroAddress}", found "${B}"`]],
-      ["OwnershipTransferred", [A, B], [`owner: expected "${A}", found "${B}"`]],
+      ["OwnershipTransferred", [A, ZeroAddress], [`owner: expected "${A}", found "${ZeroAddress}"`]], // accepted by the (empty) pending owner
       ["ResolverDeauthorized", [A], [`resolver:${A}: expected true, found false`]],
       ["ResolverAuthorized", [B], []], // not a tracked resolver
       ["EnergyTypeRegistered", [14, "x"], ['energyType:14.name: expected "", found "x"', "energyType:14.registered: expected false, found true"]],
-      ["EnergyTypeRemoved", [14, "x"], []],
+      ["EnergyTypeRemoved", [13, "h"], ['energyType:13.name: expected "h", found ""', "energyType:13.registered: expected true, found false"]],
       ["Upgraded", [B], []],
       ["Initialized", [2], []],
     ];
@@ -233,6 +352,65 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
         expect(diff(name, args).changes).to.deep.equal(changes);
       });
     }
+    it("swap-and-pop: removing a non-last project moves the last one into its place", function () {
+      const before = base();
+      (before.values["watcher:1"] as { projects: string[] }).projects = ["1", "2", "5"];
+      const r = replayEvents(iface, before, [log("ProjectTransferred", [1, 1, 2])]);
+      expect(r.problems).to.deep.equal([]);
+      expect((r.expected["watcher:1"] as { projects: string[] }).projects).to.deep.equal(["5", "2"]);
+    });
+
+    it("each event is checked against the expected state it applies to", function () {
+      const problems = (events: Log[], mutate: (s: Snapshot) => void = () => {}) => {
+        const before = base();
+        mutate(before);
+        return replayEvents(iface, before, events).problems.map((p) => p.replace(/^block \d+ log \d+: /, ""));
+      };
+      const up = log("Upgraded", [B]); // B differs from the snapshot implementation A: v2 semantics afterwards
+      expect(problems([log("WatcherUnsuspended", [1])])).to.deep.equal(["WatcherUnsuspended watcher 1 but it is not suspended in the expected state"]);
+      expect(problems([log("WatcherSuspended", [1, "r"]), log("WatcherSuspended", [1, "r"])])).to.deep.equal(["WatcherSuspended watcher 1 but it is already suspended in the expected state"]);
+      expect(problems([log("AttesterRemoved", [1, B])])).to.deep.equal([`AttesterRemoved project 1 ${B} but it is already unauthorized in the expected state`]);
+      expect(problems([log("WatcherAttesterAdded", [1, B]), log("WatcherAttesterAdded", [1, B])])).to.deep.equal([`WatcherAttesterAdded watcher 1 ${B} but it is already authorized in the expected state`]);
+      expect(problems([log("OwnershipTransferStarted", [B, A])])).to.deep.equal([`OwnershipTransferStarted by ${B} but the expected owner is ${A}`]);
+      expect(problems([log("OwnershipTransferred", [A, B])])).to.deep.equal([`OwnershipTransferred to ${B} but the expected pending owner is ${ZeroAddress}`]);
+      expect(problems([log("OwnershipTransferStarted", [A, B]), log("OwnershipTransferred", [A, B])])).to.deep.equal([]);
+      // Energy type admin: v1 one-step before the upgrade, two-step after it
+      expect(problems([log("EnergyTypeAdminTransferred", [A, B])])).to.deep.equal([]);
+      expect(problems([up, log("EnergyTypeAdminTransferred", [A, B])])).to.deep.equal([`EnergyTypeAdminTransferred to ${B} but the expected pending admin is ${ZeroAddress}`]);
+      expect(problems([log("EnergyTypeAdminTransferStarted", [B, B])])).to.deep.equal([`EnergyTypeAdminTransferStarted by ${B} but the expected admin is ${A}`]);
+      // Watcher owner: same rule
+      expect(problems([log("WatcherOwnershipTransferred", [2, B, A])])).to.deep.equal([]);
+      expect(problems([up, log("WatcherOwnershipTransferred", [2, B, A])])).to.deep.equal([`WatcherOwnershipTransferred watcher 2 to ${A} but the expected pending owner is ${ZeroAddress}`]);
+      expect(problems([up, log("WatcherOwnershipTransferStarted", [2, B, A]), log("WatcherOwnershipTransferred", [2, B, A])])).to.deep.equal([]);
+      expect(problems([log("WatcherOwnershipTransferred", [2, A, A])])).to.deep.equal([`WatcherOwnershipTransferred watcher 2 from ${A} but the expected owner is ${B}`]);
+      // Energy types
+      expect(problems([up, log("EnergyTypeRegistered", [13, "h2"])])).to.deep.equal(["EnergyTypeRegistered 13 but it is already registered in the expected state"]);
+      expect(problems([log("EnergyTypeRegistered", [13, "h2"])])).to.deep.equal([]); // v1 accepted it
+      expect(problems([log("EnergyTypeRemoved", [13, "other"])])).to.deep.equal(['EnergyTypeRemoved 13 "other" but the expected type is {"registered":true,"name":"h"}']);
+      // Ids, transfers, chain tip, deregistered projects
+      expect(problems([log("WatcherRegistered", [5, "W5", B])])).to.deep.equal(["WatcherRegistered 5 but the expected next watcher id is 3"]);
+      expect(problems([log("ProjectRegistered", [2, 2, "dup", 0])])).to.deep.equal(["ProjectRegistered 2 but the expected next project id is 3", "ProjectRegistered 2 overwrites an existing project of the expected state"]);
+      expect(problems([log("ProjectTransferred", [1, 2, 1])])).to.deep.equal([
+        "ProjectTransferred project 1 from watcher 2 but the expected watcher is 1",
+        "ProjectTransferred project 1 is not in the expected project list of watcher 2",
+      ]);
+      expect(problems([log("EnergyAttested", [1, "0x" + "11".repeat(32), 61, 120, 30, B, 1, "", [30]])])).to.deep.equal(["EnergyAttested project 1 from 61 but the expected chain tip is 60"]);
+      expect(problems([log("ProjectDeregistered", [1]), log("ProjectMetadataURISet", [1, "u"])])).to.deep.equal(["ProjectMetadataURISet on project 1, which is deregistered in the expected state"]);
+      // Old energy of a replaced attestation introduced in the window
+      const u1 = "0x" + "11".repeat(32);
+      const u2 = "0x" + "22".repeat(32);
+      const attested = log("EnergyAttested", [1, u1, 60, 120, 70, B, 1, "", [70]]);
+      expect(problems([attested, log("EnergyReplaced", [1, u1, u2, 60, 120, 70, 80, B, "", [80]])])).to.deep.equal([]);
+      expect(problems([attested, log("EnergyReplaced", [1, u1, u2, 60, 120, 1, 80, B, "", [80]])])).to.deep.equal([`EnergyReplaced of ${u1} subtracts 1 Wh but that attestation recorded 70 Wh`]);
+      expect(problems([log("EnergyReplaced", [1, u1, u2, 60, 120, 1, 80, B, "", [80]])])).to.deep.equal([]); // UID older than the snapshot: not checkable
+    });
+
+    it("logs are replayed in (blockNumber, index) order whatever order they arrive in", function () {
+      const at = (l: Log, blockNumber: number, index: number) => ({ ...l, blockNumber, index }) as unknown as Log;
+      const r = replayEvents(iface, base(), [at(log("WatcherSuspended", [1, "r"]), 9, 0), at(log("WatcherUnsuspended", [1]), 9, 1)].reverse());
+      expect(r.problems).to.deep.equal([]);
+    });
+
     it("v2-only expectations, new ids, unknown events and missing ids", function () {
       expect(diff("WatcherSuspended", [1, "r"]).r.v2.suspended).to.deep.equal({ "1": true });
       expect(diff("WatcherOwnershipTransferStarted", [2, B, A]).r.v2.pendingWatcherOwner).to.deep.equal({ "2": A });

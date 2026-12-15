@@ -188,9 +188,20 @@ export interface Replay {
 
 const add = (a: string, b: bigint) => (BigInt(a) + b).toString();
 
+/** Canonical chain order of logs. */
+const byLogPosition = (x: Log, y: Log) => x.blockNumber - y.blockNumber || x.index - y.index;
+
 /**
- * Applies the registry events logged after the snapshot (in log order) to the snapshot values, exactly as the
- * contract changes its state, so the result can be compared field by field with the state read afterwards.
+ * Replays the registry events logged after the snapshot (in log order) onto the snapshot values, so the result can
+ * be compared field by field with the state read afterwards. Each event is also checked against the expected state
+ * it applies to: its "previous" fields (previous owner, source watcher, current admin, old energy, …) and the
+ * contract's preconditions (not already suspended, attester not already added, next id, chain tip, …) must hold,
+ * otherwise a problem is recorded. That catches a slot forged without an event and later overwritten by a legitimate
+ * event. Events before the proxy's Upgraded to a new implementation follow v1 semantics (one-step watcher and admin
+ * transfers); the registry owner is Ownable2Step in both versions.
+ *
+ * Limits: only the snapshot's resolvers and probe addresses are tracked; the old energy of a replaced attestation is
+ * checked only when that attestation was introduced inside the window (older UIDs have no value in the snapshot).
  */
 export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): Replay {
   const expected = JSON.parse(JSON.stringify(before.values)) as Record<string, unknown>;
@@ -198,6 +209,8 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
   const v2: V2Expectations = { pendingEnergyTypeAdmin: ZeroAddress, pendingWatcherOwner: {}, suspended: {} };
   const upgrades: Replay["upgrades"] = [];
   const problems: string[] = [];
+  const energyOf = new Map<string, bigint>(); // UIDs introduced in the window -> their recorded energyWh
+  let upgraded = false;
   let initialized = 0;
   let applied = 0;
 
@@ -211,6 +224,14 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
     if (!p) problems.push(`${at}: project ${id} is not in the expected state`);
     return p;
   };
+  const registeredProject = (id: unknown, at: string, what: string) => {
+    const p = project(id, at);
+    if (p && !p.registered) problems.push(`${at}: ${what} on project ${id}, which is deregistered in the expected state`);
+    return p;
+  };
+  const expect = (ok: boolean, message: string) => {
+    if (!ok) problems.push(message);
+  };
   const probeIndex = (address: string) => probes.indexOf(getAddress(address));
   const moveTotal = (p: ProjectValue, energyType: bigint, delta: bigint, at: string) => {
     const field = energyType === 0n ? "consumed" : "generated";
@@ -218,8 +239,14 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
     const w = watcher(p.watcherId, at);
     if (w) w[field] = add(w[field], delta);
   };
+  const setAttester = (rights: boolean[], address: string, added: boolean, at: string, what: string) => {
+    const i = probeIndex(address);
+    if (i < 0) return;
+    expect(rights[i] !== added, `${at}: ${what} ${getAddress(address)} but it is already ${added ? "authorized" : "unauthorized"} in the expected state`);
+    rights[i] = added;
+  };
 
-  for (const log of logs) {
+  for (const log of [...logs].sort(byLogPosition)) {
     const parsed = iface.parseLog(log);
     const at = `block ${log.blockNumber} log ${log.index}`;
     if (!parsed) {
@@ -229,16 +256,23 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
     const a = parsed.args;
     applied++;
     switch (parsed.name) {
-      case "Upgraded":
-        upgrades.push({ implementation: getAddress(a.implementation), blockNumber: log.blockNumber });
+      case "Upgraded": {
+        const implementation = getAddress(a.implementation);
+        upgrades.push({ implementation, blockNumber: log.blockNumber });
+        if (implementation !== before.meta.implementation) upgraded = true;
         break;
+      }
       case "Initialized":
         initialized++;
         break;
       case "OwnershipTransferStarted":
+        expect(getAddress(a.previousOwner) === expected.owner, `${at}: OwnershipTransferStarted by ${a.previousOwner} but the expected owner is ${expected.owner}`);
         expected.pendingOwner = getAddress(a.newOwner);
         break;
       case "OwnershipTransferred":
+        // Ownable2Step (v1 and v2): only the pending owner can accept.
+        expect(getAddress(a.previousOwner) === expected.owner, `${at}: OwnershipTransferred from ${a.previousOwner} but the expected owner is ${expected.owner}`);
+        expect(getAddress(a.newOwner) === expected.pendingOwner, `${at}: OwnershipTransferred to ${a.newOwner} but the expected pending owner is ${expected.pendingOwner}`);
         expected.owner = getAddress(a.newOwner);
         expected.pendingOwner = ZeroAddress;
         break;
@@ -248,83 +282,118 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         if (key in expected) expected[key] = parsed.name === "ResolverAuthorized";
         break;
       }
-      case "EnergyTypeRegistered":
-        expected[`energyType:${a.id}`] = { registered: true, name: a.name };
+      case "EnergyTypeRegistered": {
+        const key = `energyType:${a.id}`;
+        if (upgraded) expect((expected[key] as { registered: boolean }).registered === false, `${at}: EnergyTypeRegistered ${a.id} but it is already registered in the expected state`);
+        expected[key] = { registered: true, name: a.name };
         break;
-      case "EnergyTypeRemoved":
-        expected[`energyType:${a.id}`] = { registered: false, name: "" };
+      }
+      case "EnergyTypeRemoved": {
+        const key = `energyType:${a.id}`;
+        const current = expected[key] as { registered: boolean; name: string };
+        expect(current.registered && current.name === a.name, `${at}: EnergyTypeRemoved ${a.id} "${a.name}" but the expected type is ${JSON.stringify(current)}`);
+        expected[key] = { registered: false, name: "" };
         break;
+      }
       case "EnergyTypeAdminTransferStarted":
+        expect(getAddress(a.currentAdmin) === expected.energyTypeAdmin, `${at}: EnergyTypeAdminTransferStarted by ${a.currentAdmin} but the expected admin is ${expected.energyTypeAdmin}`);
         v2.pendingEnergyTypeAdmin = getAddress(a.pendingAdmin);
         break;
       case "EnergyTypeAdminTransferred":
+        expect(getAddress(a.previousAdmin) === expected.energyTypeAdmin, `${at}: EnergyTypeAdminTransferred from ${a.previousAdmin} but the expected admin is ${expected.energyTypeAdmin}`);
+        // v1 transfers in one step; since v2 only the pending admin can accept.
+        if (upgraded) expect(getAddress(a.newAdmin) === v2.pendingEnergyTypeAdmin, `${at}: EnergyTypeAdminTransferred to ${a.newAdmin} but the expected pending admin is ${v2.pendingEnergyTypeAdmin}`);
         expected.energyTypeAdmin = getAddress(a.newAdmin);
         v2.pendingEnergyTypeAdmin = ZeroAddress;
         break;
       case "WatcherRegistered": {
         const id = BigInt(a.watcherId);
-        const value: WatcherValue = {
+        expect(id.toString() === expected.nextWatcherId, `${at}: WatcherRegistered ${id} but the expected next watcher id is ${expected.nextWatcherId}`);
+        if (`watcher:${id}` in expected) {
+          problems.push(`${at}: WatcherRegistered ${id} overwrites an existing watcher of the expected state`);
+          break;
+        }
+        expected[`watcher:${id}`] = {
           owner: getAddress(a.owner), registered: true, name: a.name, projects: [],
           generated: "0", consumed: "0", attesters: probes.map(() => false),
-        };
-        expected[`watcher:${id}`] = value;
-        expected.nextWatcherId = (BigInt(expected.nextWatcherId as string) > id ? BigInt(expected.nextWatcherId as string) : id + 1n).toString();
+        } satisfies WatcherValue;
+        expected.nextWatcherId = (id + 1n).toString();
         break;
       }
-      case "WatcherOwnershipTransferStarted":
-        if (watcher(a.watcherId, at)) v2.pendingWatcherOwner[a.watcherId.toString()] = getAddress(a.pendingOwner);
+      case "WatcherOwnershipTransferStarted": {
+        const w = watcher(a.watcherId, at);
+        if (!w) break;
+        expect(getAddress(a.currentOwner) === w.owner, `${at}: WatcherOwnershipTransferStarted watcher ${a.watcherId} by ${a.currentOwner} but the expected owner is ${w.owner}`);
+        v2.pendingWatcherOwner[a.watcherId.toString()] = getAddress(a.pendingOwner);
         break;
+      }
       case "WatcherOwnershipTransferred": {
         const w = watcher(a.watcherId, at);
-        if (w) w.owner = getAddress(a.newOwner);
-        v2.pendingWatcherOwner[a.watcherId.toString()] = ZeroAddress;
+        if (!w) break;
+        const id = a.watcherId.toString();
+        expect(getAddress(a.previousOwner) === w.owner, `${at}: WatcherOwnershipTransferred watcher ${id} from ${a.previousOwner} but the expected owner is ${w.owner}`);
+        if (upgraded) {
+          const pending = v2.pendingWatcherOwner[id] ?? ZeroAddress;
+          expect(getAddress(a.newOwner) === pending, `${at}: WatcherOwnershipTransferred watcher ${id} to ${a.newOwner} but the expected pending owner is ${pending}`);
+        }
+        w.owner = getAddress(a.newOwner);
+        v2.pendingWatcherOwner[id] = ZeroAddress;
         break;
       }
       case "WatcherSuspended":
-      case "WatcherUnsuspended":
-        if (watcher(a.watcherId, at)) v2.suspended[a.watcherId.toString()] = parsed.name === "WatcherSuspended";
+      case "WatcherUnsuspended": {
+        if (!watcher(a.watcherId, at)) break;
+        const id = a.watcherId.toString();
+        const suspend = parsed.name === "WatcherSuspended";
+        expect((v2.suspended[id] ?? false) !== suspend, `${at}: ${parsed.name} watcher ${id} but it is ${suspend ? "already suspended" : "not suspended"} in the expected state`);
+        v2.suspended[id] = suspend;
         break;
+      }
       case "WatcherAttesterAdded":
       case "WatcherAttesterRemoved": {
         const w = watcher(a.watcherId, at);
-        const i = probeIndex(a.attester);
-        if (w && i >= 0) w.attesters[i] = parsed.name === "WatcherAttesterAdded";
+        if (w) setAttester(w.attesters, a.attester, parsed.name === "WatcherAttesterAdded", at, `${parsed.name} watcher ${a.watcherId}`);
         break;
       }
       case "ProjectRegistered": {
         const id = BigInt(a.projectId);
         const w = watcher(a.watcherId, at);
+        expect(id.toString() === expected.nextProjectId, `${at}: ProjectRegistered ${id} but the expected next project id is ${expected.nextProjectId}`);
+        if (`project:${id}` in expected) {
+          problems.push(`${at}: ProjectRegistered ${id} overwrites an existing project of the expected state`);
+          break;
+        }
         expected[`project:${id}`] = {
           watcherId: a.watcherId.toString(), registered: true, energyType: a.energyType.toString(), name: a.name,
           generated: "0", consumed: "0", lastTimestamp: "0", metadataURI: "", attesters: probes.map(() => false),
         } satisfies ProjectValue;
         if (w) w.projects.push(id.toString());
-        expected.nextProjectId = (BigInt(expected.nextProjectId as string) > id ? BigInt(expected.nextProjectId as string) : id + 1n).toString();
+        expected.nextProjectId = (id + 1n).toString();
         break;
       }
       case "ProjectDeregistered": {
-        const p = project(a.projectId, at);
+        const p = registeredProject(a.projectId, at, "ProjectDeregistered");
         if (p) p.registered = false;
         break;
       }
       case "ProjectMetadataURISet": {
-        const p = project(a.projectId, at);
+        const p = registeredProject(a.projectId, at, "ProjectMetadataURISet");
         if (p) p.metadataURI = a.uri;
         break;
       }
       case "AttesterAdded":
       case "AttesterRemoved": {
-        const p = project(a.projectId, at);
-        const i = probeIndex(a.attester);
-        if (p && i >= 0) p.attesters[i] = parsed.name === "AttesterAdded";
+        const p = registeredProject(a.projectId, at, parsed.name);
+        if (p) setAttester(p.attesters, a.attester, parsed.name === "AttesterAdded", at, `${parsed.name} project ${a.projectId}`);
         break;
       }
       case "ProjectTransferred": {
-        const p = project(a.projectId, at);
+        const p = registeredProject(a.projectId, at, "ProjectTransferred");
         const from = watcher(a.fromWatcherId, at);
         const to = watcher(a.toWatcherId, at);
         if (!p || !from || !to) break;
         const id = a.projectId.toString();
+        expect(p.watcherId === a.fromWatcherId.toString(), `${at}: ProjectTransferred project ${id} from watcher ${a.fromWatcherId} but the expected watcher is ${p.watcherId}`);
         // Totals move from one watcher to the other (equal ids: net zero).
         from.generated = add(from.generated, -BigInt(p.generated));
         from.consumed = add(from.consumed, -BigInt(p.consumed));
@@ -332,7 +401,9 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         to.consumed = add(to.consumed, BigInt(p.consumed));
         // Swap-and-pop from the source list, then push to the target list (as the contract does).
         const i = from.projects.indexOf(id);
-        if (i >= 0) {
+        if (i < 0) {
+          problems.push(`${at}: ProjectTransferred project ${id} is not in the expected project list of watcher ${a.fromWatcherId}`);
+        } else {
           from.projects[i] = from.projects[from.projects.length - 1];
           from.projects.pop();
         }
@@ -341,16 +412,24 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         break;
       }
       case "EnergyAttested": {
-        const p = project(a.projectId, at);
+        const p = upgraded ? registeredProject(a.projectId, at, "EnergyAttested") : project(a.projectId, at);
         if (!p) break;
+        expect(p.lastTimestamp === "0" || p.lastTimestamp === a.fromTimestamp.toString(), `${at}: EnergyAttested project ${a.projectId} from ${a.fromTimestamp} but the expected chain tip is ${p.lastTimestamp}`);
+        expect(a.energyType.toString() === p.energyType, `${at}: EnergyAttested project ${a.projectId} with energy type ${a.energyType} but the expected type is ${p.energyType}`);
         moveTotal(p, BigInt(a.energyType), BigInt(a.energyWh), at);
         p.lastTimestamp = a.toTimestamp.toString();
+        energyOf.set(a.uid.toLowerCase(), BigInt(a.energyWh));
         break;
       }
       case "EnergyReplaced": {
-        const p = project(a.projectId, at);
+        const p = upgraded ? registeredProject(a.projectId, at, "EnergyReplaced") : project(a.projectId, at);
         if (!p) break;
+        const recorded = energyOf.get(a.oldUid.toLowerCase());
+        if (recorded !== undefined) {
+          expect(recorded === BigInt(a.oldEnergyWh), `${at}: EnergyReplaced of ${a.oldUid} subtracts ${a.oldEnergyWh} Wh but that attestation recorded ${recorded} Wh`);
+        }
         moveTotal(p, BigInt(p.energyType), BigInt(a.newEnergyWh) - BigInt(a.oldEnergyWh), at);
+        energyOf.set(a.newUid.toLowerCase(), BigInt(a.newEnergyWh));
         break;
       }
       default:
@@ -394,7 +473,7 @@ export async function registryLogs(provider: Provider, proxy: string, fromBlock:
     const end = Math.min(toBlock, start + chunk - 1);
     logs.push(...(await provider.getLogs({ address: proxy, fromBlock: start, toBlock: end })));
   }
-  return logs;
+  return logs.sort(byLogPosition);
 }
 
 /** v2 checks of section 4 that are not plain before/after comparisons. */
