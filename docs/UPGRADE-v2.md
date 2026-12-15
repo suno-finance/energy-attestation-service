@@ -446,8 +446,12 @@ script prints.
    `Slot 22 (RECORDS_FROM_BLOCK=…): N UID(s) named by EnergyAttested / EnergyReplaced, M with a v2 record`. Without
    it the script prints a `WARNING`. On a first upgrade (a v1 proxy that never ran v2) the scan is optional; on a v2
    proxy (v2 → v2.x) and on a rolled-back proxy before a re-upgrade (section 5) it is required, from the proxy's
-   deployment block (without it, step 6 fails on a v2 snapshot for every older UID the window replaces and for a
-   `KNOWN_ATTESTATION` the window did not record, see step 6). It reads one storage word per UID (`CONCURRENCY` in parallel) at the pinned block, so a large history
+   deployment block. Without it, step 6 fails in two different ways: on a v2 snapshot, the `… not derivable` line
+   (for every older UID the window replaces) and the `KNOWN_ATTESTATION: its record is NOT checked …` line (for a
+   known attestation the window did not record); on a rolled-back proxy (a v1 snapshot) there is no "missing scan"
+   line, and a first-period UID with its leftover record fails as an absence-check failure instead:
+   `hasAttestationRecord(uid) = false for the N UID(s) of the window that v2 never recorded …: <uid>` for a replaced
+   UID, `KNOWN_ATTESTATION: hasAttestationRecord(uid) = false (v1 unit)` for a known one (see step 6). It reads one storage word per UID (`CONCURRENCY` in parallel) at the pinned block, so a large history
    needs an archive RPC. Keep the file with the [upgrade record](#upgrade-record). Its shape:
    `meta` = `{chainId, blockNumber, proxy, implementation, resolvers[], probes[], takenAt, registryVersion, implementationCode}`,
    `storage` = `{slots: {"22".."26": word}, suspended: {<watcherId>: true}, pendingWatcherOwner: {<watcherId>: address},
@@ -657,8 +661,10 @@ compare).
   its record unchanged by the upgrade: `hasAttestationRecord(uid)` = false for a v1 unit (no record), its
   `getAttestationRecord(uid)` for one recorded by a v2 period. The dry run uses the attestation it created on the
   fork under the running implementation, plus `KNOWN_ATTESTATION` when given, and compares with slot 22 read before
-  the upgrade; `MODE=verify` compares with the step-1 [slot-22 scan](#records-scan) (without it, the absence check
-  on a v1 snapshot; on a v2 snapshot a failing `… its record is NOT checked …` line).
+  the upgrade. `MODE=verify` checks a `KNOWN_ATTESTATION` that the window recorded against its own event, whatever
+  the snapshot version; otherwise against the step-1 [slot-22 scan](#records-scan); without the scan, the absence
+  check on a v1 snapshot (on a rolled-back proxy a first-period record therefore fails it) and a failing
+  `… its record is NOT checked …` line on a v2 snapshot.
 - `MODE=verify` only, for the attestations of the window: `getReplacementUID(oldUid)` = `newUid` for every
   `EnergyReplaced`, `getAttestedPeriodStartUID(p, from)` and `getAttestedPeriodUID(p, from, to)` = the last UID
   the events put there, `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and
