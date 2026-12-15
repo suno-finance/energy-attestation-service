@@ -2,7 +2,7 @@
 // snapshot -> activity -> upgrade -> activity -> verify, plus tampering without events. The CLI itself is not run.
 import { describe, it } from "mocha";
 import { expect } from "chai";
-import { AbiCoder, Interface, ZeroAddress, getAddress, keccak256, type InterfaceAbi, type Log, type Provider } from "ethers";
+import { AbiCoder, Interface, ZeroAddress, ZeroHash, getAddress, keccak256, type InterfaceAbi, type Log, type Provider } from "ethers";
 import { readFileSync } from "node:fs";
 import hre from "hardhat";
 import type { NetworkConnection } from "hardhat/types/network.js";
@@ -306,6 +306,73 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       });
       expectFail(result, /EnergyReplaced of .* subtracts 1 Wh but that attestation recorded 70 Wh/);
     });
+
+    it("10: replacement link and period start forged back, then the replaced UID is replaced again", async function () {
+      let total = 0n;
+      const result = await forged(async (c) => {
+        const { uid: u1 } = await attest(c.stack, c.stack.attester, 1, 1060, [100n]);
+        await attest(c.stack, c.stack.attester, 1, 1060, [300n], { refUID: u1 });
+        await setStorage(c.connection, c.stack.proxyAddress, mappingSlot("bytes32", u1, c.entry("_replacedBy").slot), ZeroHash);
+        await setStorage(c.connection, c.stack.proxyAddress, mappingSlot("uint64", 1060, mappingSlot("uint64", 1, c.entry("_attestedPeriodStarts").slot)), u1);
+        await attest(c.stack, c.stack.attester, 1, 1060, [100n], { refUID: u1 }); // subtracts 100 again: 800 instead of 600
+        total = await c.stack.registry.getTotalGeneratedEnergy(1);
+      });
+      expect(total).to.equal(800n);
+      expectFail(result, /EnergyReplaced of .* but it was already replaced by .* in the window/);
+      expectFail(result, /EnergyReplaced of .* but the expected UID at project 1 period start 1060 is /);
+      expectFail(result, /^getReplacementUID\(oldUid\) = newUid for the 2 EnergyReplaced event\(s\) since the snapshot: /m);
+    });
+
+    it("11: suspension forged off around an attestation of the suspended watcher", async function () {
+      const result = await forged(async (c) => {
+        const slot = mappingSlot("uint64", 1, c.entry("_suspendedWatchers").slot);
+        await c.stack.registry.connect(c.stack.owner).suspendWatcher(1, "x");
+        await setStorage(c.connection, c.stack.proxyAddress, slot, ZeroHash);
+        await attest(c.stack, c.stack.attester, 1, 1060, [999n]);
+        await setStorage(c.connection, c.stack.proxyAddress, slot, "0x" + "1".padStart(64, "0"));
+      });
+      expectFail(result, /EnergyAttested project 1 but watcher 1 is suspended in the expected state/);
+    });
+
+    it("12 (v1 window): energy type flag forged, a project registered with it, then the type registered", async function () {
+      const c = await v1WithActivity();
+      const layout = await getStorageLayout(hre, "EnergyRegistryV1");
+      const slot = BigInt(layout.storage.find((x) => x.label === "_energyTypeRegistered")!.slot);
+      await setStorage(c.connection, c.stack.proxyAddress, mappingSlot("uint8", 20, slot), "0x" + "1".padStart(64, "0"));
+      await c.stack.registry.connect(c.stack.watcherOwner).registerProject(1, "P3", 20);
+      await c.stack.registry.connect(c.stack.owner).registerEnergyType(20, "late");
+      await upgradeToV2(c.connection, c.stack);
+      expectFail(await verifyNow(c.provider, c.before), /ProjectRegistered 3 with energy type 20, which is not registered in the expected state/);
+    });
+  });
+
+  describe("v2 attestation storage written in the window is read back (a forged slot with no later event fails)", function () {
+    const cases: Array<[string, RegExp]> = [
+      ["_replacedBy", /^getReplacementUID\(oldUid\) = newUid for the 1 EnergyReplaced event\(s\)/],
+      ["_attestedPeriodStarts", /^getAttestedPeriodStartUID = the last UID the events put at each of the 1 period start\(s\)/],
+      ["_attestationRecords", /^getAttestationRecord\(uid\) = \(toTimestamp, energyWh\) of the event for the 2 attestation\(s\) since the upgrade/],
+    ];
+    for (const [label, pattern] of cases) {
+      it(`${label} forged after a legitimate replacement`, async function () {
+        const { connection, stack, provider, before } = await v1WithActivity();
+        await upgradeToV2(connection, stack);
+        const { uid: u1 } = await attest(stack, stack.attester, 1, 1060, [70n]);
+        const { uid: u2 } = await attest(stack, stack.attester, 1, 1060, [80n], { refUID: u1 });
+        expect(failed((await verifyNow(provider, before)).checks)).to.deep.equal([]);
+        const base = BigInt((await getStorageLayout(hre, "EnergyRegistry")).storage.find((x) => x.label === label)!.slot);
+        const slot = {
+          _replacedBy: mappingSlot("bytes32", u1, base),
+          _attestedPeriodStarts: mappingSlot("uint64", 1060, mappingSlot("uint64", 1, base)),
+          _attestationRecords: mappingSlot("bytes32", u2, base),
+        }[label]!;
+        const value = label === "_attestationRecords" ? "0x" + (1n).toString(16).padStart(48, "0") + (1120n).toString(16).padStart(16, "0") : u1.replace(/.$/, "f");
+        await setStorage(connection, stack.proxyAddress, slot, value);
+        const result = await verifyNow(provider, before);
+        expect(result.replay.problems).to.deep.equal([]);
+        expect(failed(result.checks)).to.have.length(1);
+        expect(failed(result.checks)[0]).to.match(pattern);
+      });
+    }
   });
 
   describe("replayEvents: each event changes exactly its fields", function () {
@@ -414,6 +481,26 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       expect(problems([attested, log("EnergyReplaced", [1, u1, u2, 60, 120, 70, 80, B, "", [80]])])).to.deep.equal([]);
       expect(problems([attested, log("EnergyReplaced", [1, u1, u2, 60, 120, 1, 80, B, "", [80]])])).to.deep.equal([`EnergyReplaced of ${u1} subtracts 1 Wh but that attestation recorded 70 Wh`]);
       expect(problems([log("EnergyReplaced", [1, u1, u2, 60, 120, 1, 80, B, "", [80]])])).to.deep.equal([]); // UID older than the snapshot: not checkable
+      // A UID is replaced once, only while it occupies its period start, and only for its own project and period
+      const u3 = "0x" + "33".repeat(32);
+      const replace = (old: string, nu: string, projectId = 1, from = 60, to = 120) => log("EnergyReplaced", [projectId, old, nu, from, to, 70, 80, B, "", [80]]);
+      expect(problems([replace(u1, u2), replace(u1, u3)])).to.deep.equal([
+        `EnergyReplaced of ${u1} but it was already replaced by ${u2} in the window`,
+        `EnergyReplaced of ${u1} but the expected UID at project 1 period start 60 is ${u2}`,
+      ]);
+      expect(problems([attested, replace(u3, u2)])).to.deep.equal([`EnergyReplaced of ${u3} but the expected UID at project 1 period start 60 is ${u1}`]);
+      expect(problems([attested, replace(u1, u2, 2)])).to.deep.equal([`EnergyReplaced of ${u1} for project 2 [60, 120) but it was attested for project 1 [60, 120)`]);
+      expect(problems([attested, replace(u1, u2, 1, 60, 180)])).to.deep.equal([`EnergyReplaced of ${u1} for project 1 [60, 180) but it was attested for project 1 [60, 120)`]);
+      // A project needs a registered energy type (0 = consumer is always valid)
+      expect(problems([log("ProjectRegistered", [3, 2, "P3", 14])])).to.deep.equal(["ProjectRegistered 3 with energy type 14, which is not registered in the expected state"]);
+      expect(problems([log("ProjectRegistered", [3, 2, "P3", 13])])).to.deep.equal([]);
+      // A suspended watcher cannot attest, register or move projects; it can still correct (replace) its data
+      const suspend1 = log("WatcherSuspended", [1, "r"]);
+      expect(problems([suspend1, log("EnergyAttested", [1, u1, 60, 120, 30, B, 1, "", [30]])])).to.deep.equal(["EnergyAttested project 1 but watcher 1 is suspended in the expected state"]);
+      expect(problems([suspend1, log("ProjectRegistered", [3, 1, "P3", 0])])).to.deep.equal(["ProjectRegistered 3 but watcher 1 is suspended in the expected state"]);
+      expect(problems([suspend1, log("ProjectTransferred", [1, 1, 2])])).to.deep.equal(["ProjectTransferred project 1 but watcher 1 is suspended in the expected state"]);
+      expect(problems([log("WatcherSuspended", [2, "r"]), log("ProjectTransferred", [1, 1, 2])])).to.deep.equal(["ProjectTransferred project 1 but watcher 2 is suspended in the expected state"]);
+      expect(problems([suspend1, replace(u1, u2)])).to.deep.equal([]);
     });
 
     it("logs are replayed in (blockNumber, index) order whatever order they arrive in", function () {

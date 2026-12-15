@@ -4,10 +4,11 @@
 //
 // Verification model: the registry events logged after the snapshot block are replayed onto the snapshot values
 // into the EXPECTED state (replayEvents), and each event is checked against the state it applies to; every value
-// read at the verification block must equal the expected one, field by field. Coverage is limited to what the
-// snapshot records: attester rights only for the probe addresses (none by default), isAuthorizedResolver only for
-// the snapshot's resolvers, and no v2-only storage (per-UID records, period starts, replacement links) apart from
-// the optional KNOWN_ATTESTATION checks.
+// read at the verification block must equal the expected one, field by field, and the v2 attestation storage the
+// window's events wrote (replacement links, period starts, records of v2 attestations) is read back. Coverage is
+// limited to what the snapshot records: attester rights only for the probe addresses (none by default),
+// isAuthorizedResolver only for the snapshot's resolvers, and attestation storage only where an event of the window
+// wrote it (plus the optional KNOWN_ATTESTATION checks). replayEvents lists what an event check cannot see.
 import { Contract, Interface, ZeroAddress, ZeroHash, getAddress, type ContractRunner, type InterfaceAbi, type Log, type Provider } from "ethers";
 import { normalizeRuntime, sameBytes32 } from "./dry-run-lib.js";
 
@@ -176,10 +177,21 @@ export interface V2Expectations {
   suspended: Record<string, boolean>;
 }
 
+/** Attestation storage the v1 views cannot read, as the events of the window leave it (UIDs lower-case). */
+export interface AttestationExpectations {
+  /** Every EnergyReplaced of the window, in log order: getReplacementUID(oldUid) must be newUid. */
+  replacements: Array<{ oldUid: string; newUid: string }>;
+  /** "projectId:fromTimestamp" -> the last UID the window put there: getAttestedPeriodStartUID must return it. */
+  periodStarts: Record<string, string>;
+  /** UIDs introduced after the upgrade: getAttestationRecord(uid) must be (toTimestamp, energyWh). */
+  records: Array<{ uid: string; toTimestamp: string; energyWh: string }>;
+}
+
 export interface Replay {
   /** Snapshot values with every event applied: what the verification block must show. */
   expected: Record<string, unknown>;
   v2: V2Expectations;
+  attestations: AttestationExpectations;
   /** Implementations announced by Upgraded, in log order, with their block numbers. */
   upgrades: Array<{ implementation: string; blockNumber: number }>;
   initialized: number;
@@ -198,12 +210,23 @@ const byLogPosition = (x: Log, y: Log) => x.blockNumber - y.blockNumber || x.ind
  * be compared field by field with the state read afterwards. Each event is also checked against the expected state
  * it applies to: its "previous" fields (previous owner, source watcher, current admin, old energy, …) and the
  * contract's preconditions (not already suspended, attester not already added, next id, chain tip, …) must hold,
- * otherwise a problem is recorded. That catches a slot forged without an event and later overwritten by a legitimate
- * event. Events before the proxy's Upgraded to a new implementation follow v1 semantics (one-step watcher and admin
- * transfers); the registry owner is Ownable2Step in both versions.
+ * otherwise a problem is recorded. A slot forged without an event is therefore caught when a later event states
+ * its previous value or depends on it as a precondition. Events before the proxy's Upgraded to a new implementation
+ * follow v1 semantics (one-step watcher and admin transfers, no suspension); the registry owner is Ownable2Step in
+ * both versions.
  *
- * Limits: only the snapshot's resolvers and probe addresses are tracked; the old energy of a replaced attestation is
- * checked only when that attestation was introduced inside the window (older UIDs have no value in the snapshot).
+ * Checked preconditions: previous owner / admin / watcher owner, the pending one on a v2 accept, suspension state
+ * (suspend, unsuspend; no attestation, project registration or project transfer touching a suspended watcher;
+ * replacement is allowed while suspended), attester add/remove flips the probe's right, energy type registered
+ * (removal, v2 registration, project registration), next ids, registered project, chain tip, project energy type,
+ * and for a replacement: oldUid not already replaced in the window, oldUid is the UID the window last put at its
+ * period start, and, for UIDs introduced in the window, the same project and period and the recorded energy.
+ *
+ * Not detectable from events: who sent a transaction (events carry no msg.sender, so a forged owner, admin or
+ * watcher owner that acts and is restored before the verification block goes unseen); a forged value that a later
+ * event overwrites without stating the previous one (metadata URI, resolver authorization, a v1
+ * EnergyTypeRegistered over a registered type, attester rights of non-probe addresses); the occupant, project,
+ * period and energy of a UID older than the snapshot, beyond what the contract itself enforces on replacement.
  */
 export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): Replay {
   const expected = JSON.parse(JSON.stringify(before.values)) as Record<string, unknown>;
@@ -211,7 +234,10 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
   const v2: V2Expectations = { pendingEnergyTypeAdmin: ZeroAddress, pendingWatcherOwner: {}, suspended: {} };
   const upgrades: Replay["upgrades"] = [];
   const problems: string[] = [];
-  const energyOf = new Map<string, bigint>(); // UIDs introduced in the window -> their recorded energyWh
+  // UIDs introduced in the window (lower-case) -> where and with what energy; older UIDs are not in the snapshot.
+  const introduced = new Map<string, { projectId: string; from: string; to: string; energyWh: bigint }>();
+  const replacedBy = new Map<string, string>(); // every oldUid replaced in the window -> its newUid
+  const attestations: AttestationExpectations = { replacements: [], periodStarts: {}, records: [] };
   let upgraded = false;
   let initialized = 0;
   let applied = 0;
@@ -240,6 +266,13 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
     p[field] = add(p[field], delta);
     const w = watcher(p.watcherId, at);
     if (w) w[field] = add(w[field], delta);
+  };
+  const notSuspended = (watcherId: unknown, at: string, what: string) =>
+    expect(!v2.suspended[String(watcherId)], `${at}: ${what} but watcher ${watcherId} is suspended in the expected state`);
+  const introduce = (uid: string, projectId: string, from: string, to: string, energyWh: bigint) => {
+    introduced.set(uid, { projectId, from, to, energyWh });
+    attestations.periodStarts[`${projectId}:${from}`] = uid;
+    if (upgraded) attestations.records.push({ uid, toTimestamp: to, energyWh: energyWh.toString() });
   };
   const setAttester = (rights: boolean[], address: string, added: boolean, at: string, what: string) => {
     const i = probeIndex(address);
@@ -361,6 +394,9 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         const id = BigInt(a.projectId);
         const w = watcher(a.watcherId, at);
         expect(id.toString() === expected.nextProjectId, `${at}: ProjectRegistered ${id} but the expected next project id is ${expected.nextProjectId}`);
+        const type = expected[`energyType:${a.energyType}`] as { registered: boolean } | undefined;
+        expect(a.energyType.toString() === "0" || type?.registered === true, `${at}: ProjectRegistered ${id} with energy type ${a.energyType}, which is not registered in the expected state`);
+        notSuspended(a.watcherId, at, `ProjectRegistered ${id}`);
         if (`project:${id}` in expected) {
           problems.push(`${at}: ProjectRegistered ${id} overwrites an existing project of the expected state`);
           break;
@@ -396,6 +432,8 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         if (!p || !from || !to) break;
         const id = a.projectId.toString();
         expect(p.watcherId === a.fromWatcherId.toString(), `${at}: ProjectTransferred project ${id} from watcher ${a.fromWatcherId} but the expected watcher is ${p.watcherId}`);
+        notSuspended(a.fromWatcherId, at, `ProjectTransferred project ${id}`);
+        if (a.toWatcherId.toString() !== a.fromWatcherId.toString()) notSuspended(a.toWatcherId, at, `ProjectTransferred project ${id}`);
         // Totals move from one watcher to the other (equal ids: net zero).
         from.generated = add(from.generated, -BigInt(p.generated));
         from.consumed = add(from.consumed, -BigInt(p.consumed));
@@ -418,20 +456,34 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         if (!p) break;
         expect(p.lastTimestamp === "0" || p.lastTimestamp === a.fromTimestamp.toString(), `${at}: EnergyAttested project ${a.projectId} from ${a.fromTimestamp} but the expected chain tip is ${p.lastTimestamp}`);
         expect(a.energyType.toString() === p.energyType, `${at}: EnergyAttested project ${a.projectId} with energy type ${a.energyType} but the expected type is ${p.energyType}`);
+        notSuspended(p.watcherId, at, `EnergyAttested project ${a.projectId}`);
         moveTotal(p, BigInt(a.energyType), BigInt(a.energyWh), at);
         p.lastTimestamp = a.toTimestamp.toString();
-        energyOf.set(a.uid.toLowerCase(), BigInt(a.energyWh));
+        introduce(a.uid.toLowerCase(), a.projectId.toString(), a.fromTimestamp.toString(), a.toTimestamp.toString(), BigInt(a.energyWh));
         break;
       }
       case "EnergyReplaced": {
+        // Allowed while the watcher is suspended (the contract lets it correct its data).
         const p = upgraded ? registeredProject(a.projectId, at, "EnergyReplaced") : project(a.projectId, at);
         if (!p) break;
-        const recorded = energyOf.get(a.oldUid.toLowerCase());
-        if (recorded !== undefined) {
-          expect(recorded === BigInt(a.oldEnergyWh), `${at}: EnergyReplaced of ${a.oldUid} subtracts ${a.oldEnergyWh} Wh but that attestation recorded ${recorded} Wh`);
+        const oldUid = a.oldUid.toLowerCase();
+        const [projectId, from, to] = [a.projectId.toString(), a.fromTimestamp.toString(), a.toTimestamp.toString()];
+        const earlier = replacedBy.get(oldUid);
+        expect(earlier === undefined, `${at}: EnergyReplaced of ${a.oldUid} but it was already replaced by ${earlier} in the window`);
+        const occupant = attestations.periodStarts[`${projectId}:${from}`];
+        expect(occupant === undefined || occupant === oldUid, `${at}: EnergyReplaced of ${a.oldUid} but the expected UID at project ${projectId} period start ${from} is ${occupant}`);
+        const known = introduced.get(oldUid);
+        if (known) {
+          expect(
+            known.projectId === projectId && known.from === from && known.to === to,
+            `${at}: EnergyReplaced of ${a.oldUid} for project ${projectId} [${from}, ${to}) but it was attested for project ${known.projectId} [${known.from}, ${known.to})`
+          );
+          expect(known.energyWh === BigInt(a.oldEnergyWh), `${at}: EnergyReplaced of ${a.oldUid} subtracts ${a.oldEnergyWh} Wh but that attestation recorded ${known.energyWh} Wh`);
         }
         moveTotal(p, BigInt(p.energyType), BigInt(a.newEnergyWh) - BigInt(a.oldEnergyWh), at);
-        energyOf.set(a.newUid.toLowerCase(), BigInt(a.newEnergyWh));
+        replacedBy.set(oldUid, a.newUid.toLowerCase());
+        attestations.replacements.push({ oldUid, newUid: a.newUid.toLowerCase() });
+        introduce(a.newUid.toLowerCase(), projectId, from, to, BigInt(a.newEnergyWh));
         break;
       }
       default:
@@ -439,7 +491,7 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         problems.push(`${at}: event ${parsed.name} is not handled by the replay`);
     }
   }
-  return { expected, v2, upgrades, initialized, problems, applied };
+  return { expected, v2, attestations, upgrades, initialized, problems, applied };
 }
 
 /** Compares expected and actual values; objects are compared field by field ("watcher:1.owner"). */
@@ -581,6 +633,38 @@ async function postUpgradeChecks(
     contextOk &&= registered === project.registered && watcherId === project.watcherId && energyType === project.energyType;
   }
   checks.push(["getProjectContext(p) matches getProject(p) for every project", contextOk]);
+  // Attestation storage written in the window (v2-only views; also covers UIDs older than the snapshot).
+  const { replacements, periodStarts, records } = replay.attestations;
+  const replacementIssues: string[] = [];
+  for (const r of replacements) {
+    const found = await call("getReplacementUID", r.oldUid);
+    if (!sameBytes32(found, r.newUid)) replacementIssues.push(`${r.oldUid} -> ${found}, event said ${r.newUid}`);
+  }
+  checks.push([
+    `getReplacementUID(oldUid) = newUid for the ${replacements.length} EnergyReplaced event(s) since the snapshot${replacementIssues.length ? ": " + replacementIssues.join("; ") : ""}`,
+    replacementIssues.length === 0,
+  ]);
+  const startIssues: string[] = [];
+  for (const [key, uid] of Object.entries(periodStarts)) {
+    const [projectId, from] = key.split(":");
+    const found = await call("getAttestedPeriodStartUID", projectId, from);
+    if (!sameBytes32(found, uid)) startIssues.push(`project ${projectId} start ${from} = ${found}, events say ${uid}`);
+  }
+  checks.push([
+    `getAttestedPeriodStartUID = the last UID the events put at each of the ${Object.keys(periodStarts).length} period start(s) written since the snapshot${startIssues.length ? ": " + startIssues.join("; ") : ""}`,
+    startIssues.length === 0,
+  ]);
+  const recordIssues: string[] = [];
+  for (const r of records) {
+    const [toTimestamp, energyWh] = await call("getAttestationRecord", r.uid);
+    if (toTimestamp.toString() !== r.toTimestamp || energyWh.toString() !== r.energyWh) {
+      recordIssues.push(`${r.uid} = (${toTimestamp}, ${energyWh}), event said (${r.toTimestamp}, ${r.energyWh})`);
+    }
+  }
+  checks.push([
+    `getAttestationRecord(uid) = (toTimestamp, energyWh) of the event for the ${records.length} attestation(s) since the upgrade${recordIssues.length ? ": " + recordIssues.join("; ") : ""}`,
+    recordIssues.length === 0,
+  ]);
   if (opts.knownAttestation) {
     const k = opts.knownAttestation;
     checks.push([

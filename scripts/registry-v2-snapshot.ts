@@ -28,11 +28,13 @@
 // - verify: re-reads the same values at the pinned block, replays the registry events logged since the
 //   snapshot block onto the snapshot (the expected state), checking each event against the state it applies to,
 //   and compares every recorded field. An event that does not fit the expected state fails the run. Not compared:
-//   attester rights of non-probe addresses, resolvers other than the snapshot's, and v2-only storage (records,
-//   period starts, replacement links) apart from KNOWN_ATTESTATION. Then the v2 checks: implementation changed, exactly one
+//   attester rights of non-probe addresses, resolvers other than the snapshot's, attestation storage that no event
+//   of the window wrote (apart from KNOWN_ATTESTATION), and who sent each transaction (see replayEvents in
+//   registry-snapshot-lib.ts). Then the v2 checks: implementation changed, exactly one
 //   Upgraded (to it) and no Initialized since the snapshot, the resolver authorized at the upgrade block,
 //   pending admin / pending watcher owners / suspensions as the v2 events say (0x0 / false otherwise), new
-//   views answer, getProjectContext matches getProject, new implementation code = contracts/EnergyRegistry.sol
+//   views answer, getProjectContext matches getProject, replacement links / period starts / v2 records match the
+//   window's EnergyAttested and EnergyReplaced events, new implementation code = contracts/EnergyRegistry.sol
 //   of the checked-out commit, optional NEW_IMPLEMENTATION and KNOWN_ATTESTATION.
 // Exit codes: 0 = pass (snapshot written / all checks passed); 1 = a check failed; 2 = usage, configuration
 // or RPC error (nothing was verified).
