@@ -52,5 +52,5 @@ export function mappingSlot(keyType: string, key: unknown, slot: bigint): bigint
 
 /** Normalizes a solc type label so the same type compiled under a renamed contract compares equal. */
 export function normalizeTypeLabel(label: string): string {
-  return label.replace(/EnergyRegistryV1\./g, "EnergyRegistry.");
+  return label.replace(/EnergyRegistry(?:V1|V2Release)\./g, "EnergyRegistry.");
 }

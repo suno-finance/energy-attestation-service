@@ -24,10 +24,11 @@
 //   about 2 min on Celo), a large registry may need an archive RPC.
 // - snapshot: reads every value the §4 checklist compares (owner, pending owner, energy type admin, next ids,
 //   isAuthorizedResolver, every watcher, every project, energy types 0-255) at the pinned block, plus the
-//   EIP-1967 implementation slot (the v1 implementation: the ROLLBACK TARGET) and whether its code is the v1
-//   baseline of this repository, the raw v2 slots 22-26 (eth_getStorageAt: the words themselves, and the
-//   slot-23/24 entries of every watcher and slot-26 entries of every project; v1 has no views for them) and
-//   whether the proxy answers the v2 views (meta.registryVersion), and writes it to SNAPSHOT_FILE (default
+//   EIP-1967 implementation slot (the running implementation: the ROLLBACK TARGET) and whether its code is the
+//   v1 baseline, this tree's EnergyRegistry or the v2 release fixture (contracts/test/EnergyRegistryV2Release.sol),
+//   the raw v2 slots 22-26 (eth_getStorageAt: the words themselves, and the slot-23/24 entries of every
+//   watcher and slot-26 entries of every project; v1 has no views for them) and whether the proxy answers the
+//   v2 views (meta.registryVersion), and writes it to SNAPSHOT_FILE (default
 //   registry-snapshot-<chainId>-<block>.json, git-ignored). Keep that file with the upgrade record.
 // - verify: re-reads the same values at the pinned block, replays the registry events logged since the
 //   snapshot block onto the snapshot (the expected state; the v2-only state starts from the raw slots, and
@@ -71,13 +72,17 @@ const env = (name: string): string | undefined => process.env[name]?.trim() || u
 
 const V1_LABEL = "v1 baseline (contracts/test/EnergyRegistryV1.sol, main e7f77d0)";
 const V2_LABEL = "v2 (contracts/EnergyRegistry.sol of this commit)";
+const RELEASE_LABEL = "v2 release (contracts/test/EnergyRegistryV2Release.sol)";
 
+/** Label of the implementation's code; the current tree is tried before the v2 release fixture (they match while the tree is the release). */
 async function implementationKind(provider: JsonRpcProvider, implementation: string): Promise<string> {
-  const [v1, v2] = await Promise.all([hre.artifacts.readArtifact("EnergyRegistryV1"), hre.artifacts.readArtifact("EnergyRegistry")]);
-  return classifyImplementation(await provider.getCode(implementation), [
-    { label: V1_LABEL, deployedBytecode: v1.deployedBytecode, immutableReferences: v1.immutableReferences as CodeCandidate["immutableReferences"] },
-    { label: V2_LABEL, deployedBytecode: v2.deployedBytecode, immutableReferences: v2.immutableReferences as CodeCandidate["immutableReferences"] },
-  ]);
+  const names = ["EnergyRegistryV1", "EnergyRegistry", "EnergyRegistryV2Release"];
+  const labels = [V1_LABEL, V2_LABEL, RELEASE_LABEL];
+  const artifacts = await Promise.all(names.map((name) => hre.artifacts.readArtifact(name)));
+  return classifyImplementation(
+    await provider.getCode(implementation),
+    artifacts.map((a, i) => ({ label: labels[i], deployedBytecode: a.deployedBytecode, immutableReferences: a.immutableReferences as CodeCandidate["immutableReferences"] }))
+  );
 }
 
 async function main(): Promise<number> {

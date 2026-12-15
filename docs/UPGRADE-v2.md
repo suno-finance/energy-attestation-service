@@ -405,7 +405,8 @@ script prints.
    is not, stop: the storage-layout proof and the dry-run comparison assume that baseline; find out what the proxy
    runs before going on, on Amoy too). `meta.implementationCode` holds that result: the label of the first candidate
    (v1 baseline = the compiled `contracts/test/EnergyRegistryV1.sol`, then v2 = `contracts/EnergyRegistry.sol` of
-   this commit) whose runtime code equals the implementation's `eth_getCode` once immutables and the trailing CBOR
+   this commit, then the v2 release = `contracts/test/EnergyRegistryV2Release.sol`, see
+   [v2.x storage baseline](#v2x-storage-baseline)) whose runtime code equals the implementation's `eth_getCode` once immutables and the trailing CBOR
    metadata are zeroed on both sides (different lengths never match), or `none of: …` / `no code`. The metadata hash
    (source path, contract names, NatSpec) therefore cannot cause a mismatch: `none of` means the executable code
    differs (other source or compiler settings). What git shows about the deployed source: the registry source last
@@ -653,23 +654,41 @@ compare).
   `getAttestedPeriodUID(project, from, to)` reads that map and returns the **stale, replaced v1 UID** for every v1
   attestation that was replaced under v2 (the start map and `getReplacementUID` still show the current one). Prefer
   rolling forward to a fixed implementation over rolling back to v1.
-- **What the tools support for a fix-forward (v2 → v2.x).** The storage check is in the repository only for
-  v1 → v2 (`test/RegistryUpgrade.test.ts`: solc layout diff and `validateUpgrade(V1, V2)`); for v2.x, add the same
-  test with v2 as the base (copy `contracts/EnergyRegistry.sol` of the `registry-v2.0.0` tag as a fixture, as was
-  done for v1) or run the `@openzeppelin/hardhat-upgrades` `validateUpgrade` by hand. **`MODE=verify` supports
+- <a id="v2x-storage-baseline"></a>**v2.x storage baseline (refresh per release).** `contracts/test/EnergyRegistryV2Release.sol`
+  is a test-only copy of the registry as released (`contracts/EnergyRegistry.sol` with `IEnergyRegistry.sol`
+  inlined, renamed `EnergyRegistryV2Release` / `IEnergyRegistryV2Release`; copied at `bb471d9`, where its runtime
+  code equals `contracts/EnergyRegistry.sol`), and `contracts/test/EnergyAttestationResolverV2Release.sol` the same
+  for the resolver. `test/RegistryUpgradeV2x.test.ts` checks the tree against them: solc layout diff (every release
+  variable keeps slot, offset and type; new variables only take `__gap` slots and the gap still ends at slot 71),
+  `validateUpgrade(release -> current)` (and, as a control, that `validateUpgrade(release -> v1)` is refused), a
+  populated release proxy (suspension, pending proposals, per-UID records, replacement links) upgraded in place
+  with every view unchanged, and that the resolver still compiles to the released code (immutables and metadata
+  masked; a resolver change needs a new deployment and schema, never a registry upgrade). While the tree is the
+  release these pass trivially; any v2.x change is checked against the release. Step 1 recognizes the running v2 by
+  this fixture (`meta.implementationCode` = `v2 release (…)` once the tree holds v2.x). **Refresh** once every
+  network runs the new release (until then the fixture must stay the oldest code still behind a proxy): regenerate
+  both files from the released commit with the same renames (contract and interface names only; update the commit
+  in the header), check at that commit that their runtime code equals the build of `contracts/EnergyRegistry.sol` /
+  `contracts/EnergyAttestationResolver.sol` (immutables and metadata masked: `normalizeRuntime` of
+  `scripts/dry-run-lib.ts`, as step 1 compares), run `npx hardhat test test/RegistryUpgradeV2x.test.ts`, and commit them with the last network's
+  [upgrade record](#upgrade-record). If the contracts change before the `registry-v2.0.0` tag, refresh from the
+  tagged commit. Never edit the fixtures by hand otherwise.
+- **What the tools support for a fix-forward (v2 → v2.x).** The storage check is the
+  [v2.x storage baseline](#v2x-storage-baseline) above (`test/RegistryUpgradeV2x.test.ts`); the v1 → v2 one stays in
+  `test/RegistryUpgrade.test.ts`. **`MODE=verify` supports
   v2 → v2.x** (`test/RegistrySnapshot.test.ts`, "v2 -> v2.x"): take `MODE=snapshot` on the proxy while it runs v2
   (it records `meta.registryVersion = v2` and the raw slots 22–26), upgrade, then run `MODE=verify` from the v2.x
   checkout against that previous v2 snapshot. Events before the `Upgraded` are checked with the v2 rules, the
   suspensions and proposals start from the snapshot's raw slots, and the code check expects
   `contracts/EnergyRegistry.sol` of the checked-out commit (v2.x). Differences from a first upgrade: step 1's
-  `meta.implementationCode` prints `none of` for the running v2 once the tree holds v2.x (compare its address with the
-  `registryImpl` of the previous upgrade record instead); a UID replaced in the window but attested before the
+  `meta.implementationCode` prints `v2 release (…)` for the running v2 once the tree holds v2.x (`none of` means the
+  proxy runs neither: compare its address with the `registryImpl` of the previous upgrade record); a UID replaced in the window but attested before the
   snapshot is not checked for the absence of a record (it may be a v2 unit); `KNOWN_ATTESTATION` checks only
   `getAttestedPeriodUID` (its unit may have a record). The dry run does not support v2 → v2.x: its "known v1
   attestation" on a proxy that already runs v2 gets a record, so `hasAttestationRecord(uid) = false` fails; rely on
   step 6 there.
-- Never upgrade to an implementation whose storage layout was not checked against v2 (run the storage-layout
-  test and `validateUpgrade` with v2 as the base). **The one exception is the rollback to the v1 implementation of
+- Never upgrade to an implementation whose storage layout was not checked against v2
+  (`test/RegistryUpgradeV2x.test.ts`, the storage-layout diff and `validateUpgrade` with the v2 release as the base). **The one exception is the rollback to the v1 implementation of
   the snapshot:** `validateUpgrade(v2 -> v1)` fails by design, because v1 drops the five v2 variables. The rollback is
   still storage-safe for v1: `test/RegistryUpgrade.test.ts` proves that v1's layout is v2's with slots 22–26 back
   inside `__gap`, which v1 never reads. Rolling back is therefore a deliberate skip of that check, for that address

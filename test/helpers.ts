@@ -1,6 +1,6 @@
 // Shared fixtures for the registry v2 / upgrade / gas suites.
 // Deploys the real EAS contracts (SchemaRegistry + EAS), an ERC1967 proxy with the chosen
-// EnergyRegistry implementation and the current EnergyAttestationResolver.
+// EnergyRegistry implementation and the current EnergyAttestationResolver (or its v2 release fixture).
 import { AbiCoder, Contract, ZeroAddress, ZeroHash, type ContractTransactionReceipt } from "ethers";
 import type { NetworkConnection } from "hardhat/types/network.js";
 import type { EAS, EnergyAttestationResolver, EnergyRegistry, SchemaRegistry } from "../typechain-types/index.js";
@@ -9,7 +9,8 @@ import type { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/types.
 export const SCHEMA =
   "uint64 projectId, uint32 readingCount, uint32 readingIntervalMinutes, uint256[] readings, uint64 fromTimestamp, string method, string metadataURI";
 
-export type RegistryImpl = "EnergyRegistry" | "EnergyRegistryV1";
+export type RegistryImpl = "EnergyRegistry" | "EnergyRegistryV1" | "EnergyRegistryV2Release";
+export type ResolverImpl = "EnergyAttestationResolver" | "EnergyAttestationResolverV2Release";
 
 export function encodeReport(
   projectId: bigint | number,
@@ -45,7 +46,11 @@ export interface Stack {
 }
 
 /** Deploys EAS + registry proxy (given implementation) + resolver, and registers the schema. */
-export async function deployStack(connection: NetworkConnection, impl: RegistryImpl): Promise<Stack> {
+export async function deployStack(
+  connection: NetworkConnection,
+  impl: RegistryImpl,
+  resolverImpl: ResolverImpl = "EnergyAttestationResolver"
+): Promise<Stack> {
   const { ethers } = connection;
   const signers = await ethers.getSigners();
   const [owner, attester, other, watcherOwner] = signers;
@@ -60,7 +65,7 @@ export async function deployStack(connection: NetworkConnection, impl: RegistryI
   const proxyAddress = await proxy.getAddress();
   const registry = (await ethers.getContractAt("EnergyRegistry", proxyAddress)) as unknown as EnergyRegistry;
 
-  const resolver = (await (await ethers.getContractFactory("EnergyAttestationResolver")).deploy(
+  const resolver = (await (await ethers.getContractFactory(resolverImpl)).deploy(
     await eas.getAddress(),
     proxyAddress
   )) as unknown as EnergyAttestationResolver;

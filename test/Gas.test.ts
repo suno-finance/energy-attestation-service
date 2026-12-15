@@ -10,7 +10,7 @@ import { getStorageLayout, mappingSlot, slotOf } from "./storageLayout.js";
 interface Measurement {
   scenario: string;
   readings: number;
-  gas: Record<RegistryImpl, bigint>;
+  gas: Record<"EnergyRegistryV1" | "EnergyRegistry", bigint>;
 }
 
 const DAY_MINUTES = 1440;

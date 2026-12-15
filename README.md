@@ -1103,7 +1103,7 @@ mapping(uint64 => PendingProjectTransfer) private _pendingProjectTransfers; // s
 uint256[45] private __gap;                                        // slots 27–71
 ```
 
-Rule: **consumed slots + remaining gap must always equal 50.** `test/RegistryUpgrade.test.ts` diffs the solc storage layout against the v1 baseline (`contracts/test/EnergyRegistryV1.sol`, a test-only copy of the v1 source at `e7f77d0`; step 1 of the upgrade reports whether the deployed implementation runs that code) and runs OpenZeppelin's `validateUpgrade`.
+Rule: **consumed slots + remaining gap must always equal 50.** `test/RegistryUpgrade.test.ts` diffs the solc storage layout against the v1 baseline (`contracts/test/EnergyRegistryV1.sol`, a test-only copy of the v1 source at `e7f77d0`; step 1 of the upgrade reports whether the deployed implementation runs that code) and runs OpenZeppelin's `validateUpgrade`. Every later v2.x change is checked the same way against the v2 release (`contracts/test/EnergyRegistryV2Release.sol`, refreshed per release) by `test/RegistryUpgradeV2x.test.ts` ([v2.x storage baseline](docs/UPGRADE-v2.md#v2x-storage-baseline)).
 
 **When to use:** adding new on-chain aggregation fields, changing registry data structures, fixing a state-management bug in `recordAttestation`/`recordReplacement`. Do not use for attestation validation changes — that is a resolver upgrade.
 
@@ -1679,6 +1679,7 @@ The suite prints its own count (`npm test` / `npx hardhat test`); it covers:
 - Two-step watcher ownership, energy type admin and project transfers (one-step `transferProject` removed); energy type hygiene
 - Watcher suspension matrix (including a project-transfer laundering attempt)
 - v1 → v2 upgrade of a populated proxy: every view unchanged, legacy duplicate/replacement/lookup behavior, storage-layout diff, OpenZeppelin `validateUpgrade`
+- v2 release → v2.x (this tree): storage-layout diff, `validateUpgrade`, a populated release proxy (suspensions, pending proposals, records) upgraded with every view unchanged, resolver code unchanged (`test/RegistryUpgradeV2x.test.ts`)
 - Gas snapshot of v1 vs v2 through the real EAS contracts (`test/Gas.test.ts`)
 - Upgrade dry-run helpers: remote chain id over a mock JSON-RPC server (redirects refused), address lookup and empty overrides, `KNOWN_ATTESTATION` parsing, `MAX_IDS` (`test/DryRunLib.test.ts`)
 - Read-only snapshot / verify of a v1 proxy around the upgrade: event replay per event type, each event checked against the expected state (previous values, suspension, energy types, replacement of the current UID only; forged slots that a later event depends on fail), attestation storage of the window read back (links, period starts and periods, records and their absence), duplicate probes, probe derivation from attester events, activity of every kind before and after the upgrade, writes without events, missing or repeated upgrades, `Initialized`, resolver authorization at the upgrade block (`test/RegistrySnapshot.test.ts`); implementation deploy path and guards (`test/DeployImplLib.test.ts`); generated ABI and `docs/ABI.md` drift (`test/AbiExport.test.ts`)

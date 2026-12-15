@@ -100,6 +100,8 @@ contracts/
   EnergyRegistry.sol              # UUPS state contract (v2)
   IEnergyRegistry.sol             # Interface used by the resolver
   test/EnergyRegistryV1.sol       # TEST-ONLY copy of the v1 implementation (upgrade baseline)
+  test/EnergyRegistryV2Release.sol, test/EnergyAttestationResolverV2Release.sol
+                                  # TEST-ONLY copies of the v2 release (v2.x storage baseline; refresh per release)
 abi/                              # Generated ABIs (npm run export-abi); docs/ABI.md lists every function, event and error (constructors and the resolver's payable receive() are only in abi/*.json)
 scripts/
   deploy.ts                       # Fresh stack: registry implementation + proxy + resolver, then authorizeResolver
