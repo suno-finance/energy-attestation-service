@@ -185,7 +185,7 @@ holders with `registry.owner()`, `registry.pendingOwner()`, `registry.getEnergyT
 (de)authorizations are announced and reviewable before they execute; the energy type admin and resolver owner should
 also be multisigs. With a timelock the upgrade calldata of section 3 is unchanged: the Safe schedules it on the
 timelock (`schedule(target = proxy, value = 0, data, predecessor = 0x0, salt, delay)`) and executes it after the
-delay (`execute(...)` with the same arguments).
+delay (`execute(target, value, data, predecessor, salt)`: the same values, without `delay`).
 
 ### Removed
 
@@ -232,7 +232,8 @@ Where the net deltas come from:
   (2,100), plus the `newUid == oldUid` check (22 gas, a pure comparison): about 24,200. v2 no longer does v1's
   rewrite of the existing `[project][from][to]` period-map slot (about 5,000: cold access plus a non-zero to
   non-zero write), which brings it to about 19,200; the remaining ~1,000 of the measured 20,210 is not attributed
-  to a single item. About +1.2% on a real Polygon replacement (1,719,855 gas).
+  to a single item (it includes the guards a replacement shares with a new attestation: the registered-project guard,
+  about 100, and the uint192 bound and record write guards, about 150). About +1.2% on a real Polygon replacement (1,719,855 gas).
 
 ## 2. Storage layout
 
@@ -263,7 +264,8 @@ in the upgrade record. No tag is created by this repository.
 
 <a id="upgrade-record"></a>**Upgrade record.** The owner's archive of one network's upgrade: the step-1 snapshot file,
 the source commit, the v2 implementation address and its deploy transaction (step 2), the dry-run output (step 3),
-the upgrade transaction hash (step 5) and the step-6 output. This repository has no file for it; where it is kept is
+the upgrade transaction hash (step 5), the step-6 output, the step-0 result (the authorized resolvers found and
+any inverted units) and the second-RPC cross-check output. This repository has no file for it; where it is kept is
 the owner's decision. `deployment-addresses.json` keeps `registryImpl` = the v1 implementation of the original
 deployment: the deploy script does not update it, and whether to update it after step 6 is the owner's decision.
 Integrators take the current implementation from the proxy itself (EIP-1967 slot, or the last `Upgraded` log),
@@ -308,9 +310,10 @@ implementation slot, owner and `Upgraded` log on the explorer). No variable pins
 own latest − `CONFIRMATIONS`), so two snapshots usually land on different blocks and their `values` may differ by
 the events in between. Compare them with the tool instead: before step 5, run `MODE=verify` against the second RPC
 with the first RPC's snapshot file; its first two check lines (`every registry event … applied` and `every snapshot
-value equals the snapshot plus those events`) must be `[ok]`, while the implementation and `Upgraded` lines fail by
-design because nothing was upgraded yet (if the second RPC is behind the snapshot block, the run stops with exit 2:
-wait and rerun). After step 5, run step 6 once per RPC against that same snapshot file; both
+value equals the snapshot plus those events`) must be `[ok]`, and so must `no Initialized event …`, while the
+implementation and `Upgraded` lines fail by design because nothing was upgraded yet (if the second RPC is behind the
+snapshot block, the run stops with exit 2: wait and rerun). [Verify on a proxy that still runs v1](#verify-on-v1)
+lists exactly what fails then. After step 5, run step 6 once per RPC against that same snapshot file; both
 must pass. The first RPC's snapshot file is the one kept in the upgrade record.
 
 **`.env` is loaded by every `npx hardhat` command.** `hardhat.config.ts` imports `dotenv/config`, so a `.env` in the
@@ -364,7 +367,17 @@ script prints.
    differs (other source or compiler settings). What git shows about the deployed source: the registry source last
    changed in `2912492` (2026-03-31 13:44 UTC) and is unchanged at `e7f77d0`; Polygon and Celo were deployed after it
    (`deployedAt` 2026-04-01), Amoy before it (2026-03-31 00:23 UTC), so Amoy may run an earlier source and is the most
-   likely to print `none of`. The repository does not record the deploy commits. And the
+   likely to print `none of`. The repository does not record the deploy commits.
+
+   **If step 1 prints `none of`** (Amoy included), the repository has no tool that names the code; find it by hand:
+   read the implementation's explorer-verified source and compiler settings, or build candidate commits (e.g.
+   `a8be9b3`, `6f4596a`, `2912492`) in a separate checkout and compare their `deployedBytecode` with `eth_getCode` the
+   same way (immutables and metadata zeroed). Continue only once the running source is known and its storage layout
+   is checked against v2 (as `test/RegistryUpgrade.test.ts` does for the baseline). Whether Celo and Polygon may go
+   ahead while Amoy is unresolved is the owner's call. Amoy is a rehearsal network; for Celo and Polygon, their own
+   step 1 must report the v1 baseline before their step 5.
+
+   It also prints the
    pending registry owner (a pending `transferOwnership` proposal survives the upgrade: if it is not intended, cancel it
    first with `transferOwnership(address(0))`, which OpenZeppelin `Ownable2Step` allows, or complete it). `REGISTRY_ADDRESS` / `RESOLVER_ADDRESS` default to `deployment-addresses.json` for the RPC's
    chain id. Only that one resolver is recorded (`meta.resolvers` holds it; the script takes no list), so step 6
@@ -384,7 +397,8 @@ script prints.
    attesters[]}` and `energyType:<0..255>` = `{registered, name}`; integers in `values` are decimal strings
    (`meta.blockNumber` is a JSON number, `meta.takenAt` an ISO-8601 UTC timestamp of the run) and each
    `attesters[i]` is the right of `meta.probes[i]`. Take it shortly
-   before step 5; activity in between is expected and handled in step 6.
+   before step 5 (behind a timelock: before `schedule`, so the window covers everything up to `execute`; recheck the
+   owner and pending owner before `execute`); activity in between is expected and handled in step 6.
 
    Every read is pinned to that block and runs `CONCURRENCY` calls in parallel (default 8). A full node keeps the
    state of only the newest ~128 blocks (about 4 minutes on Polygon and Amoy, about 2 minutes on Celo); if the RPC answers
@@ -429,7 +443,8 @@ script prints.
    under v2** and their records, totals and chain tip are checked. Exit code 0 = every check passed, 1 = a check
    failed or the script stopped with an error.
    The resolver, EAS and schema UID are read from `deployment-addresses.json` for Polygon (137), Celo (42220)
-   and Amoy (80002); override them with `RESOLVER_ADDRESS`, `EAS_ADDRESS`, `SCHEMA_UID`. The script stops if
+   and Amoy (80002); override them with `RESOLVER_ADDRESS`, `EAS_ADDRESS`, `SCHEMA_UID`. `REGISTRY_ADDRESS` has no
+   default here: with `FORK_URL` it is required. The script stops if
    the proxy, resolver or EAS address has no code. Optional
    `KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid` adds the v1-lookup checks for a real attestation
    (the uid is compared case-insensitively). The before/after comparison covers watcher and project IDs
@@ -439,10 +454,13 @@ script prints.
    in section 4 apply to the dry run only).
    Without `FORK_URL` it runs a self-contained local demo; without `NEW_IMPLEMENTATION` it deploys an
    implementation on the fork only and the printed calldata is illustrative.
-   The fork starts at the latest block of `FORK_URL` when the script starts (no pinned block). If the real resolver
+   The fork starts at the latest block of `FORK_URL` when the script starts (no pinned block) and reads the remote
+   state of that block lazily while it runs, so a full node that prunes it (~128 blocks, step 1) can fail mid-run with
+   "missing trie node": use an archive RPC for `FORK_URL` if that happens. If the real resolver
    is paused or not authorized, the v1 attestation on the fork reverts before the simulated upgrade, and the script
    stops with exit 1: only the stack resolution, the code-presence checks of proxy, resolver and EAS, the
-   implementation checks (code, `proxiableUUID`, bytecode) and the printed transaction exist at that point; the simulated upgrade and every section-4 check never ran. That reflects the network's
+   implementation checks (code, `proxiableUUID`, bytecode) and the printed transaction exist at that point; the
+   simulated upgrade and every section-4 check never ran. That reflects the network's
    state, not the implementation, but the dry run is incomplete: get the resolver working (unpaused and authorized;
    the owners' call) and run it again before step 5. Run it shortly
    before step 5, and again if the owner, the resolver authorization or the implementation changes in between.
@@ -462,7 +480,12 @@ script prints.
 6. **Verify (read-only, no key)** against the step-1 snapshot. Start it only once the step-5 transaction has at
    least `CONFIRMATIONS` confirmations (default 32 blocks: about 1 minute on Polygon and Amoy, about 32 seconds on Celo):
    verify reads at latest − `CONFIRMATIONS`, so earlier it still sees v1 and fails the implementation and `Upgraded`
-   checks. That failure is not a reason to roll back; wait and rerun. `CONFIRMATIONS` can be lowered, at the risk
+   checks. That failure is not a reason to roll back; wait and rerun.
+   <a id="verify-on-v1"></a>**Verify on a proxy that still runs v1** (too early, or an RPC that has not seen the
+   upgrade) fails exactly these lines: `implementation changed (was X, now X)` with the same address twice,
+   `implementation = NEW_IMPLEMENTATION …` if that variable is set, and `exactly one Upgraded event … (found 0:
+   none)`. No v2 view is called in that case (the v2 checks stop there), so no other line fails: the two replay lines
+   and `no Initialized event …` must be `[ok]`. Any other failing line is a real disagreement. `CONFIRMATIONS` can be lowered, at the risk
    of verifying a block that a reorg later replaces.
 
    ```bash
@@ -507,7 +530,8 @@ script prints.
    block; storage at ids at or above `getNextWatcherId()` / `getNextProjectId()` (never read); who sent each transaction (events carry no `msg.sender`, so a forged owner, admin or
    watcher owner that acts and is restored before the verification block is not seen); a forged value that a later
    event overwrites without stating the previous one (metadata URI, resolver authorization, a v1
-   `EnergyTypeRegistered` over a registered type). Then it runs the v2 checks of section 4; if a v2 view reverts (for example
+   `EnergyTypeRegistered` over a registered type). Then it runs the v2 checks of section 4, including that the code at the new implementation address equals
+   `contracts/EnergyRegistry.sol` of this commit (immutables and metadata masked, as in step 1); if a v2 view reverts (for example
    the proxy points at an implementation without them), that is a failed check, not an aborted run. Exit codes:
    **0** = pass, **1** = a check failed (each line is printed `[ok]` / `[FAIL]`), **2** = usage, configuration or
    RPC error (nothing was verified; fix and rerun). Finally, the next regular
@@ -568,6 +592,14 @@ compare).
   `getAttestedPeriodUID(project, from, to)` reads that map and returns the **stale, replaced v1 UID** for every v1
   attestation that was replaced under v2 (the start map and `getReplacementUID` still show the current one). Prefer
   rolling forward to a fixed implementation over rolling back to v1.
+- **What the tools support for a fix-forward (v2 → v2.x).** The storage check is in the repository only for
+  v1 → v2 (`test/RegistryUpgrade.test.ts`: solc layout diff and `validateUpgrade(V1, V2)`); for v2.x, add the same
+  test with v2 as the base (copy `contracts/EnergyRegistry.sol` of this commit as a fixture, as was done for v1) or
+  run the `@openzeppelin/hardhat-upgrades` `validateUpgrade` by hand. `MODE=verify` does not support v2 → v2.x: it
+  treats every event before the `Upgraded` as v1 (one-step transfers, no suspension checks), its v1-compatible
+  snapshot cannot hold suspensions, pending proposals or records, and its code check expects this commit's v2. The
+  dry run does not either: its "known v1 attestation" on a proxy that already runs v2 gets a record, so
+  `hasAttestationRecord(uid) = false` fails. A v2 → v2.x upgrade needs its own verification procedure.
 - Never upgrade to an implementation whose storage layout was not checked against v2 (run the storage-layout
   test and `validateUpgrade` with v2 as the base). **The one exception is the rollback to the v1 implementation of
   the snapshot:** `validateUpgrade(v2 -> v1)` fails by design, because v1 drops the four v2 variables. The rollback is
@@ -612,14 +644,20 @@ compare).
     event fails the replay instead, as the entry `block N log M: WatcherUnsuspended watcher W but it is not suspended
     in the expected state` inside the check line `every registry event in blocks … applied (…)`.
   - **Step 6, pending proposals (slots 24, 25).** Neutralized by the current holder (watcher owner for slot 24,
-    energy type admin for slot 25; the registry owner cannot do it for them), they verify cleanly: the replay
+    energy type admin for slot 25; the role of registry owner cannot do it for them, although on Polygon and Celo
+    the same EOA currently holds both the registry owner and energy type admin roles), they verify cleanly: the replay
     expects the current holder as pending. Left alone, they fail as the entry `watcher W pending owner <address>` in
     the same combined line, or as `getPendingEnergyTypeAdmin() = 0x0… (…; found <address>)`. Neutralize them before
     running step 6. If the stale address accepted first, the replay reports `WatcherOwnershipTransferred watcher W to
     <address> but the expected pending owner is 0x0…` or `EnergyTypeAdminTransferred to <address> but the expected
     pending admin is 0x0…`: that is a takeover by a stale proposal, not a tool limit; never accept it.
-  - **`KNOWN_ATTESTATION`.** Use a v1-era attestation. One recorded in the first v2 period keeps its record in slot
-    22, so `hasAttestationRecord(uid) = false` fails for it.
+  - **Records from the first v2 period (slot 22).** Such a UID keeps its record. If the re-upgrade window replaces
+    one that is still current, the replay expects no record for that `oldUid` (it was not introduced after the
+    upgrade), so the line `hasAttestationRecord(uid) = false for the N UID(s) of the window that v2 never recorded
+    …: <uid>` lists it: accept exactly those UIDs, the ones you can show were recorded in the first v2 period (their
+    `EnergyAttested` / `EnergyReplaced` came after the first `Upgraded` to v2 and before the rollback). For the same
+    reason use a v1-era attestation as `KNOWN_ATTESTATION`: one recorded in the first v2 period fails
+    `hasAttestationRecord(uid) = false`.
 
 ## 6. Development dependency
 
