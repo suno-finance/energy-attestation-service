@@ -87,7 +87,8 @@ with `InvalidPeriod(from, to)`. The pre-upgrade check in section 3 finds them.
 
 **Replacements.** The old UID must be the current attestation of exactly `(projectId, from, to)`, otherwise
 `AttestationNotFound(oldUid)` (a zero `oldUid` is also rejected; v1 accepted it from a resolver on a free
-period). The accumulators subtract the **stored** `energyWh` of the old UID. For attestations recorded by v1
+period, once per registry: it then sets `getReplacementUID(0x0)`, so a second one reverts; such a unit has only an
+`EnergyReplaced` event and does not move the chain tip). The accumulators subtract the **stored** `energyWh` of the old UID. For attestations recorded by v1
 (no record) the registry falls back to the `oldEnergyWh` argument supplied by the resolver — the sum of the
 old attestation's readings as decoded from EAS. There is no backfill of v1 records. `EnergyReplaced.oldEnergyWh`
 is always the value actually subtracted. The new UID gets its record. `AttestationAlreadyReplaced` is unchanged.
@@ -291,6 +292,18 @@ it is a v2 unit.
 without `--network`, and leave `PRIVATE_KEY_DEPLOYER` / `PRIVATE_KEY_WATCHER` unset (Hardhat resolves those
 configuration variables only for `--network amoy|celo|polygon`).
 
+**One RPC is trusted.** Steps 0, 1, 3 and 6 read through a single `RPC_URL` / `FORK_URL`; a wrong or malicious
+endpoint can show a consistent false state. For mainnet, repeat step 1 and step 6 against a second, independent RPC
+(or check the implementation slot, owner and `Upgraded` log on the explorer) before trusting the result.
+
+**`.env` is loaded by every `npx hardhat` command.** `hardhat.config.ts` imports `dotenv/config`, so a `.env` in the
+working directory fills `process.env` (variables already set in the shell win). Two consequences for steps 0, 1, 3
+and 6: `PRIVATE_KEY_*` from `.env` end up in the environment, but nothing reads them without `--network`; and a
+leftover `REGISTRY_ADDRESS`, `RESOLVER_ADDRESS`, `EAS_ADDRESS` or `SCHEMA_UID` in `.env` (for example from Amoy)
+silently overrides the `deployment-addresses.json` defaults on another chain. Run these steps from a directory
+without `.env`, or pass every address explicitly on the command line, and check the proxy and chain id each script
+prints.
+
 0. **Pre-upgrade check (read-only): legacy units with `toTimestamp <= fromTimestamp`.** First list every resolver
    the registry has ever authorized: the `ResolverAuthorized(resolver)` events of the proxy (block explorer
    "Events" tab, or `eth_getLogs` with `address` = proxy and `topics[0]` = `keccak256("ResolverAuthorized(address)")`
@@ -298,9 +311,10 @@ configuration variables only for `--network amoy|celo|polygon`).
    block of the proxy's first `Upgraded` log, which the `ERC1967Proxy` constructor emits, or the creation transaction
    on the explorer; this repository does not record it). If the only addresses are deployed `EnergyAttestationResolver` contracts
    (the network's `resolver` in `deployment-addresses.json`, or an address whose explorer-verified source is this
-   repository's `EnergyAttestationResolver`), no such unit can exist and the check is done. Otherwise scan the proxy's `EnergyAttested` events (or the
+   repository's `EnergyAttestationResolver`), no such unit can exist and the check is done. Otherwise scan the proxy's `EnergyAttested` and `EnergyReplaced` events (a v1 replacement could create a unit,
+   see "Replacements" in section 1) (or the
    subgraph's `energyAttestations { id fromTimestamp toTimestamp }`, paginated; The Graph cannot compare two
-   fields in a filter, so compare client-side) and list any with `toTimestamp <= fromTimestamp`. Such units cannot
+   fields in a filter, so compare client-side; that list includes replacements, one entity per `newUid`) and list any with `toTimestamp <= fromTimestamp`. Such units cannot
    be replaced after the upgrade (see [Legacy units with an empty or inverted period](#legacy-inverted-periods)). What
    the contracts allow: leave them (they stay counted and stay current, but frozen), or, **before** the upgrade, have
    the same directly authorized resolver replace them under v1 (same period; v1 has no `InvalidPeriod` check) with
@@ -317,10 +331,14 @@ configuration variables only for `--network amoy|celo|polygon`).
    `isAuthorizedResolver(<resolver>)`, every watcher and project (all IDs, no cap), energy types 0–255, and the
    EIP-1967 implementation slot, and writes `registry-snapshot-<chainId>-<block>.json` (or `SNAPSHOT_FILE`; the
    default name is git-ignored, so step 2's clean-tree check still passes). It prints
-   the **current implementation = ROLLBACK TARGET** and whether its code is the v1 baseline of this repository, and the
+   the **current implementation = ROLLBACK TARGET** and whether its code is the v1 baseline of this repository (if it
+   is not, stop: the storage-layout proof and the dry-run comparison assume that baseline; find out what the proxy
+   runs before going on, on Amoy too), and the
    pending registry owner (a pending `transferOwnership` proposal survives the upgrade: if it is not intended, cancel it
    first with `transferOwnership(address(0))`, which OpenZeppelin `Ownable2Step` allows, or complete it). `REGISTRY_ADDRESS` / `RESOLVER_ADDRESS` default to `deployment-addresses.json` for the RPC's
-   chain id. Attester sets cannot be enumerated by a view, so attester rights are recorded, and compared in step 6,
+   chain id. Only that one resolver is recorded (`meta.resolvers` holds it; the script takes no list), so step 6
+   tracks `isAuthorizedResolver` for it alone. If step 0 found other resolvers that are still authorized, read
+   `isAuthorizedResolver(<address>)` for each by hand before step 5 and after step 6. Attester sets cannot be enumerated by a view, so attester rights are recorded, and compared in step 6,
    **only for probe addresses**, and there are none by default: without probes attester storage is not checked
    at all (the script prints a `WARNING`). Pass the known attesters as `PROBE_ADDRESSES=0xA,0xB`, or set
    `PROBE_FROM_BLOCK=<proxy deployment block>` to derive the probes from every `AttesterAdded` /
@@ -330,7 +348,8 @@ configuration variables only for `--network amoy|celo|polygon`).
    `values` = `owner`, `pendingOwner`, `energyTypeAdmin`, `nextWatcherId`, `nextProjectId`, `resolver:<address>`
    (bool), `watcher:<id>` = `{owner, registered, name, projects[], generated, consumed, attesters[]}`,
    `project:<id>` = `{watcherId, registered, energyType, name, generated, consumed, lastTimestamp, metadataURI,
-   attesters[]}` and `energyType:<0..255>` = `{registered, name}`; integers are decimal strings and each
+   attesters[]}` and `energyType:<0..255>` = `{registered, name}`; integers in `values` are decimal strings
+   (`meta.blockNumber` is a JSON number, `meta.takenAt` an ISO-8601 UTC timestamp of the run) and each
    `attesters[i]` is the right of `meta.probes[i]`. Take it shortly
    before step 5; activity in between is expected and handled in step 6.
 
@@ -386,7 +405,10 @@ configuration variables only for `--network amoy|celo|polygon`).
    (exit code 0 if the covered IDs pass); rerun with the printed `MAX_IDS` (step 6 has no cap).
    Without `FORK_URL` it runs a self-contained local demo; without `NEW_IMPLEMENTATION` it deploys an
    implementation on the fork only and the printed calldata is illustrative.
-   The fork starts at the latest block of `FORK_URL` when the script starts (no pinned block). Run it shortly
+   The fork starts at the latest block of `FORK_URL` when the script starts (no pinned block). If the real resolver
+   is paused or not authorized, the end-to-end v1 attestation on the fork fails and the script exits 1: that
+   reflects the network's state, not the implementation. Whether to fix that state first or accept the other checks
+   (bytecode, calldata, section 4) is the owner's decision. Run it shortly
    before step 5, and again if the owner, the resolver authorization or the implementation changes in between.
 4. **Compare** the dry-run `data` with `upgradeToAndCall(<implementation from step 2>, 0x)` and the `to` with the
    proxy of the table above. Selector `0x4f1ef286`.
@@ -508,7 +530,30 @@ compare).
   attestation that was replaced under v2 (the start map and `getReplacementUID` still show the current one). Prefer
   rolling forward to a fixed implementation over rolling back to v1.
 - Never upgrade to an implementation whose storage layout was not checked against v2 (run the storage-layout
-  test and `validateUpgrade` with v2 as the base).
+  test and `validateUpgrade` with v2 as the base). **The one exception is the rollback to the v1 implementation of
+  the snapshot:** `validateUpgrade(v2 -> v1)` fails by design, because v1 drops the four v2 variables. The rollback is
+  still storage-safe for v1: `test/RegistryUpgrade.test.ts` proves that v1's layout is v2's with slots 22–25 back
+  inside `__gap`, which v1 never reads. Rolling back is therefore a deliberate skip of that check, for that address
+  only; any other implementation (a v2.x fix) must pass it.
+- **Verifying a rollback.** `MODE=verify` does not support it (it requires the new implementation to answer the v2
+  views, so it fails on v1 by design). Check by hand: take `MODE=snapshot` just before the rollback transaction and
+  again after it (both read only v1-compatible views); the two `values` must be equal apart from what the events
+  between them changed, and `meta.implementation` of the second must be the v1 address, which the script also reports
+  as the v1 baseline. The proxy's last `Upgraded` log must name that address, and the next regular attestation
+  through EAS must succeed.
+- **Upgrading to v2 again after a rollback revives slots 22–25.** Stale pending proposals become acceptable again
+  (a pending watcher owner or energy type admin can take the role even if v1 moved it one-step in the meantime),
+  suspension flags apply again with no new `WatcherSuspended` event (the subgraph does not see them), and a watcher
+  suspended before the rollback may have attested under v1. v1 has no views for these slots, so read them before the
+  re-upgrade with `eth_getStorageAt(proxy, slot)`: slot 25 is `_pendingEnergyTypeAdmin` (the address in the low 20
+  bytes); for each watcher id `w`, `keccak256(abi.encode(uint64 w, uint256 24))` is its pending owner and
+  `keccak256(abi.encode(uint64 w, uint256 23))` its suspension flag (non-zero = suspended). Right after the
+  re-upgrade, in the same block if you can (e.g. one Safe batch), neutralize what you found: a pending proposal by
+  proposing the current holder's own address (`transferWatcherOwnership(w, <current owner>)` from the watcher owner,
+  `transferEnergyTypeAdmin(<current admin>)` from the admin), a stale suspension with `unsuspendWatcher(w)` (owner;
+  it emits `WatcherUnsuspended`). Then confirm with `getPendingWatcherOwner`, `getPendingEnergyTypeAdmin` and
+  `isWatcherSuspended`. A same-block batch needs every holder in it; otherwise a stale pending address has the time
+  between the two transactions to accept.
 
 ## 6. Development dependency
 
@@ -522,12 +567,16 @@ only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips t
 - **Subgraph**: new events `WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`,
   `EnergyTypeAdminTransferStarted` are handled; `WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred` now fire
   on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team: whoever deploys and operates the subgraph, i.e. holds `GRAPH_DEPLOY_KEY`); only the current pending owner/admin is indexed, not proposal history. Its handlers also index v1 history correctly (v1 events keep their signatures; `subgraph/tests/` replays real Polygon events recorded under v1), so deploy and sync it **before** the on-chain upgrade of each network: it then follows the upgrade without a gap. A v1 subgraph left running after the upgrade ignores the new events (suspensions, proposals). Deploying needs `GRAPH_DEPLOY_KEY` of the Studio account that owns the three subgraphs (README, "Subgraph development"). Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
-  "Suspension and global totals"). The version label stays 0.0.6 (never deployed) and ships with the v2 handlers.
+  "Suspension and global totals"). The version label stays `v0.0.6` (`subgraph/package.json` `0.0.6`; never deployed) and ships with the v2 handlers.
 - **SDK**: the one-step transfer calls now only propose; add the accept calls, the new views, events and errors, and
-  drop `EnergyRevoked`. During the rollout one network can run v2 while another still runs v1; neither contract
-  has a version view, so detect v2 per network by calling a v2-only view on the proxy (README,
+  drop `EnergyRevoked`. During the rollout one network can run v2 while another still runs v1; the registry
+  has no version view (the resolver's `version()` is EAS `SchemaResolver`'s semver, `1.3.0`, unrelated to the
+  registry version), so detect v2 per network by calling a v2-only view on the proxy (README,
   [Independent indexers](../README.md#independent-indexers), "Implementation in effect") and treat only a
   missing-function revert as v1.
 - **Resolver**: unchanged. Its runtime bytecode is identical to the deployed one; `IEnergyRegistry.sol` gained
   `getProjectContext` and NatSpec, so compiling the resolver from this tree yields a different metadata hash — verify
-  the deployed resolver from the commit it was deployed from.
+  the deployed resolver from the commit it was deployed from. The repository does not record that commit. What git
+  shows: the resolver source (and `IEnergyRegistry.sol`) last changed before the deployments (`deployedAt`
+  2026-03-31 / 2026-04-01) in `6f4596a` (2026-03-30), and is identical at `e7f77d0`, the v1 registry baseline; the
+  explorer-verified source of the deployed resolver is the authority.
