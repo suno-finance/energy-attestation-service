@@ -506,7 +506,7 @@ describe("EnergyAttestationResolver", function () {
       const toWatcherId = 2n;
 
       await registry.connect(watcherOwner).proposeProjectTransfer(projectId, toWatcherId);
-      await registry.connect(signers[4]).acceptProjectTransfer(projectId);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
 
       expect(await registry.getProjectWatcherId(projectId)).to.equal(toWatcherId);
     });
@@ -519,7 +519,7 @@ describe("EnergyAttestationResolver", function () {
       const toWatcherId = 2n;
 
       await registry.connect(watcherOwner).proposeProjectTransfer(projectId, toWatcherId);
-      await expect(registry.connect(signers[4]).acceptProjectTransfer(projectId))
+      await expect(registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n))
         .to.emit(registry, "ProjectTransferred")
         .withArgs(projectId, watcherId, toWatcherId);
     });
@@ -536,7 +536,7 @@ describe("EnergyAttestationResolver", function () {
       expect(await registry.getTotalGeneratedEnergyByWatcher(toWatcherId)).to.equal(0n);
 
       await registry.connect(watcherOwner).proposeProjectTransfer(projectId, toWatcherId);
-      await registry.connect(signers[4]).acceptProjectTransfer(projectId);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
 
       expect(await registry.getTotalGeneratedEnergyByWatcher(watcherId)).to.equal(0n);
       expect(await registry.getTotalGeneratedEnergyByWatcher(toWatcherId)).to.equal(5000n);
@@ -556,7 +556,7 @@ describe("EnergyAttestationResolver", function () {
       await attestEnergy(eas, schemaUID, attester, 2, 1000, 2000, 3000n, "manual", 0);
 
       await registry.connect(watcherOwner).proposeProjectTransfer(2, toWatcherId);
-      await registry.connect(signers[4]).acceptProjectTransfer(2);
+      await registry.connect(signers[4]).acceptProjectTransfer(2, 2n);
 
       expect(await registry.getTotalConsumedEnergyByWatcher(watcherId)).to.equal(0n);
       expect(await registry.getTotalConsumedEnergyByWatcher(toWatcherId)).to.equal(3000n);
@@ -570,7 +570,7 @@ describe("EnergyAttestationResolver", function () {
       await registry.connect(watcherBOwner).registerWatcher("Watcher B");
 
       await registry.connect(watcherOwner).proposeProjectTransfer(projectId, 2n);
-      await registry.connect(signers[4]).acceptProjectTransfer(projectId);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
 
       // New owner can add an attester
       await registry.connect(watcherBOwner).addAttester(projectId, signers[5].address);
@@ -584,7 +584,7 @@ describe("EnergyAttestationResolver", function () {
       await registry.connect(signers[4]).registerWatcher("Watcher B");
 
       await registry.connect(watcherOwner).proposeProjectTransfer(projectId, 2n);
-      await registry.connect(signers[4]).acceptProjectTransfer(projectId);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
 
       const newProjects = await registry.getWatcherProjects(2n);
       expect(newProjects).to.include(BigInt(projectId));
@@ -631,7 +631,7 @@ describe("EnergyAttestationResolver", function () {
 
       // Should not revert even with zero energy
       await registry.connect(watcherOwner).proposeProjectTransfer(projectId, 2n);
-      await registry.connect(signers[4]).acceptProjectTransfer(projectId);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
       expect(await registry.getProjectWatcherId(projectId)).to.equal(2n);
     });
   });

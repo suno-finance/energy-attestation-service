@@ -44,7 +44,8 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         uint64 watcherId;   // ID of the watcher that owns this project
         bool registered;    // False after deregisterProject() (irreversible). Then recordAttestation and
                             // recordReplacement revert ProjectNotRegistered (the resolver checks it first),
-                            // and so do the project's management calls; history and totals are kept
+                            // and so do the project's management calls except cancelProjectTransfer
+                            // (a pending transfer can still be withdrawn); history and totals are kept
         uint8 energyType;   // 0 = consumer; 1–255 = generator (matches energy type registry ID)
         string name;        // Human-readable label (e.g. "Solar Farm Alpha")
     }
@@ -266,6 +267,7 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     error ReplacementUidEqualsOld(bytes32 uid);
     error NoPendingProjectTransfer(uint64 projectId);
     error StaleProjectTransfer(uint64 projectId);
+    error ProposalTargetMismatch(uint64 projectId, uint64 expectedToWatcherId, uint64 pendingToWatcherId);
 
     // ──────────────────────────────────────────────
     //  Modifiers
@@ -627,21 +629,28 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     ///         Migrates the project's accumulated energy totals from the source watcher to the target.
     ///         Removes the project from the source watcher's project list and appends it to the target's.
     ///         Per-project attesters stay with the project; watcher-wide attesters do not carry over.
+    ///         The proposal does not fix the attester list: the source owner can add per-project attesters
+    ///         until the accept, so the target owner must review isProjectAttester / AttesterAdded after
+    ///         accepting and remove unwanted ones.
     ///         Per-UID records and attested periods are keyed by project, so they are unaffected.
+    ///         The caller names the target it reviewed (expectedToWatcherId): if the proposal was replaced
+    ///         by one to another watcher in between, it reverts ProposalTargetMismatch.
     ///         The proposal is only valid in the state it was made in: if the project is no longer under
     ///         the proposal's source watcher, or that watcher's owner is no longer the proposer (e.g. the
     ///         watcher changed hands after proposing), it reverts StaleProjectTransfer; the current
     ///         source owner can cancel it or propose again.
     /// @dev Reverts, in this order: ProjectNotRegistered; NoPendingProjectTransfer;
+    ///      ProposalTargetMismatch(projectId, expectedToWatcherId, pendingToWatcherId);
     ///      UnauthorizedWatcherOwner(caller, toWatcherId); StaleProjectTransfer(projectId);
     ///      WatcherIsSuspended(fromWatcherId); WatcherIsSuspended(toWatcherId). Clears the proposal and
     ///      emits ProjectTransferred.
     ///      Scans the source watcher's project list (unbounded), so gas grows linearly with it.
-    function acceptProjectTransfer(uint64 projectId) external {
+    function acceptProjectTransfer(uint64 projectId, uint64 expectedToWatcherId) external {
         if (!_projects[projectId].registered) revert ProjectNotRegistered(projectId);
         PendingProjectTransfer memory pending = _pendingProjectTransfers[projectId];
         uint64 toWatcherId = pending.toWatcherId;
         if (toWatcherId == 0) revert NoPendingProjectTransfer(projectId);
+        if (toWatcherId != expectedToWatcherId) revert ProposalTargetMismatch(projectId, expectedToWatcherId, toWatcherId);
         _requireWatcherOwner(toWatcherId);
         uint64 fromWatcherId = _projects[projectId].watcherId;
         if (fromWatcherId != pending.fromWatcherId || _watchers[fromWatcherId].owner != pending.proposer) {

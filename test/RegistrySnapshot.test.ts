@@ -747,7 +747,7 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       const before = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], await provider.getBlockNumber());
       await v1TransferProject(stack, watcherOwner, 1, 3);
       await upgradeToV2(connection, stack);
-      await expect(registry.connect(watcherOwner).acceptProjectTransfer(1)).to.be.revertedWithCustomError(registry, "StaleProjectTransfer");
+      await expect(registry.connect(watcherOwner).acceptProjectTransfer(1, 1)).to.be.revertedWithCustomError(registry, "StaleProjectTransfer");
       const result = await verifyNow(provider, before);
       expect(result.replay.problems).to.deep.equal([]);
       expect(failed(result.checks)).to.deep.equal([]);
@@ -766,7 +766,7 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       await registry.connect(owner).unsuspendWatcher(2);
       await registry.connect(signers[7]).proposeProjectTransfer(1, 2);
       await upgradeToV2(connection, stack); // the "v2.x" implementation
-      await registry.connect(signers[5]).acceptProjectTransfer(1);
+      await registry.connect(signers[5]).acceptProjectTransfer(1, 2);
       await attest(stack, attester, 1, 1060, [5n]);
       const result = await verifyAgainstSnapshot(provider, abi, before, await provider.getBlockNumber(), {
         knownAttestation: { projectId: "1", fromTimestamp: "1000", toTimestamp: "1060", uid: (await registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase() },

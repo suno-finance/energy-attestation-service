@@ -95,7 +95,7 @@ export async function transferProjectV2(
   toWatcherId: number
 ): Promise<void> {
   await stack.registry.connect(sourceOwner).proposeProjectTransfer(projectId, toWatcherId);
-  await stack.registry.connect(targetOwner).acceptProjectTransfer(projectId);
+  await stack.registry.connect(targetOwner).acceptProjectTransfer(projectId, toWatcherId);
 }
 
 export interface AttestResult {

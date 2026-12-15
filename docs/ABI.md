@@ -25,7 +25,7 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | --- | --- | --- | --- |
 | `acceptEnergyTypeAdmin()` | `0xd7742e0c` | nonpayable | `—` |
 | `acceptOwnership()` | `0x79ba5097` | nonpayable | `—` |
-| `acceptProjectTransfer(uint64 projectId)` | `0x0b1f70e8` | nonpayable | `—` |
+| `acceptProjectTransfer(uint64 projectId, uint64 expectedToWatcherId)` | `0xcbdbcbf5` | nonpayable | `—` |
 | `acceptWatcherOwnership(uint64 watcherId)` | `0x70183419` | nonpayable | `—` |
 | `addAttester(uint64 projectId, address attester)` | `0xd17f8f69` | nonpayable | `—` |
 | `addAttesters(uint64 projectId, address[] attesters)` | `0x9bb6d8ab` | nonpayable | `—` |
@@ -152,6 +152,7 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `PeriodAlreadyAttested(uint64 projectId, uint64 fromTimestamp, uint64 toTimestamp)` | `0x53bd6096` |
 | `PeriodStartAlreadyAttested(uint64 projectId, uint64 fromTimestamp)` | `0x95a498ec` |
 | `ProjectNotRegistered(uint64 projectId)` | `0x1c65a392` |
+| `ProposalTargetMismatch(uint64 projectId, uint64 expectedToWatcherId, uint64 pendingToWatcherId)` | `0x430154f1` |
 | `ReplacementPeriodMismatch(uint64 projectId, uint64 expectedFrom, uint64 actualFrom, uint64 expectedTo, uint64 actualTo)` | `0xf862fa93` |
 | `ReplacementUidEqualsOld(bytes32 uid)` | `0xd67fffd2` |
 | `StaleProjectTransfer(uint64 projectId)` | `0xb256032a` |
