@@ -1033,11 +1033,11 @@ async function postUpgradeChecks(
   if (recordsFromBlock !== undefined || underivable.length) {
     const why = recordsFromBlock !== undefined
       ? `outside the snapshot's event scan from block ${recordsFromBlock}: introduced before it, check their record by hand (docs/UPGRADE-v2.md section 5)`
-      : "v2 snapshot without a slot-22 scan (RECORDS_FROM_BLOCK unset): not checked";
+      : "v2 snapshot without a slot-22 scan (RECORDS_FROM_BLOCK unset, required on v2): check their record by hand (docs/UPGRADE-v2.md section 5)";
     checks.push([
       `slot-22 record known from the snapshot for every UID older than the snapshot that the window replaced (${underivable.length} not derivable${underivable.length ? ", " + why + ": " + underivable.join(", ") : ""})`,
-      // Without a scan a v2 snapshot never could tell (reported, not failed); with a scan a missing UID is a gap of the scan.
-      underivable.length === 0 || recordsFromBlock === undefined,
+      // A UID whose record the snapshot cannot tell was not checked: a gap of the scan, or no scan on a v2 snapshot.
+      underivable.length === 0,
     ]);
   }
   const linked: string[] = [];
@@ -1056,7 +1056,15 @@ async function postUpgradeChecks(
       sameBytes32(await call("getAttestedPeriodUID", k.projectId, k.fromTimestamp, k.toTimestamp), k.uid),
     ]);
     const rec = before.storage?.records?.[k.uid.toLowerCase()];
-    if (rec) {
+    const fromWindow = replay.attestations.records.find((r) => r.uid === k.uid.toLowerCase());
+    if (fromWindow) {
+      // Recorded in the window under v2: its record is the event's.
+      const [toTimestamp, energyWh] = await call("getAttestationRecord", k.uid);
+      checks.push([
+        `KNOWN_ATTESTATION: getAttestationRecord(uid) = (${fromWindow.toTimestamp}, ${fromWindow.energyWh}) of its event in the window`,
+        toTimestamp.toString() === fromWindow.toTimestamp && energyWh.toString() === fromWindow.energyWh,
+      ]);
+    } else if (rec) {
       // In the snapshot's slot-22 scan: its exact record (none for a v1 unit), whatever version the proxy ran.
       const [toTimestamp, energyWh] = await call("getAttestationRecord", k.uid);
       checks.push([
@@ -1064,8 +1072,14 @@ async function postUpgradeChecks(
         toTimestamp.toString() === rec.toTimestamp && energyWh.toString() === rec.energyWh,
       ]);
     } else if (before.meta.registryVersion !== "v2") {
-      // On a v2 snapshot (v2 -> v2.x) without the scan the known attestation may be a v2 unit with a record: no absence check.
       checks.push(["KNOWN_ATTESTATION: hasAttestationRecord(uid) = false (v1 unit)", (await call("hasAttestationRecord", k.uid)) === false]);
+    } else {
+      // On a v2 snapshot the known attestation may be a v2 unit with a record: only the scan can tell which.
+      const scan = before.storage?.recordsFromBlock;
+      checks.push([
+        `KNOWN_ATTESTATION: its record is NOT checked: the uid is outside the snapshot's slot-22 scan (${scan === undefined ? "RECORDS_FROM_BLOCK unset" : `from block ${scan}`}); check getAttestationRecord(uid) by hand`,
+        false,
+      ]);
     }
   }
 }

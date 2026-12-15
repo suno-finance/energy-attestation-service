@@ -445,8 +445,9 @@ script prints.
    the snapshot block (`eth_getStorageAt`, so it also works on a v1 proxy, which has no record view), and prints
    `Slot 22 (RECORDS_FROM_BLOCK=…): N UID(s) named by EnergyAttested / EnergyReplaced, M with a v2 record`. Without
    it the script prints a `WARNING`. On a first upgrade (a v1 proxy that never ran v2) the scan is optional; on a v2
-   proxy (v2 → v2.x) and on a rolled-back proxy before a re-upgrade (section 5) take it, from the proxy's deployment
-   block. It reads one storage word per UID (`CONCURRENCY` in parallel) at the pinned block, so a large history
+   proxy (v2 → v2.x) and on a rolled-back proxy before a re-upgrade (section 5) it is required, from the proxy's
+   deployment block (without it, step 6 fails on a v2 snapshot for every older UID the window replaces and for a
+   `KNOWN_ATTESTATION` the window did not record, see step 6). It reads one storage word per UID (`CONCURRENCY` in parallel) at the pinned block, so a large history
    needs an archive RPC. Keep the file with the [upgrade record](#upgrade-record). Its shape:
    `meta` = `{chainId, blockNumber, proxy, implementation, resolvers[], probes[], takenAt, registryVersion, implementationCode}`,
    `storage` = `{slots: {"22".."26": word}, suspended: {<watcherId>: true}, pendingWatcherOwner: {<watcherId>: address},
@@ -603,8 +604,12 @@ script prints.
    `slot-22 record known from the snapshot for every UID older than the snapshot that the window replaced (N not
    derivable, …: <uid>)`: check those UIDs by hand (their slot 22 at the snapshot block on an archive RPC, see
    section 5, "Verifying a re-upgrade").
-   Without the scan a v1 snapshot checks such a UID for absence (right for a first upgrade) and a v2 snapshot cannot
-   tell: that line then passes and lists them as not checked. An event that disagrees with the expected state fails
+   Without the scan a v1 snapshot checks such a UID for absence (right for a first upgrade); a v2 snapshot cannot
+   tell, so the same line fails and lists them (`v2 snapshot without a slot-22 scan (RECORDS_FROM_BLOCK unset,
+   required on v2)`): the scan is required on a v2 proxy. A `KNOWN_ATTESTATION` is checked against the event that
+   recorded it when the window recorded it, else against the scan; on a v2 snapshot whose scan does not cover it
+   (or with no scan) the line `KNOWN_ATTESTATION: its record is NOT checked: the uid is outside the snapshot's
+   slot-22 scan (…)` fails. An event that disagrees with the expected state fails
    the run.
 
    What it does **not** detect: attester rights of addresses that are not probes (step 1; none by default);
@@ -653,7 +658,7 @@ compare).
   `getAttestationRecord(uid)` for one recorded by a v2 period. The dry run uses the attestation it created on the
   fork under the running implementation, plus `KNOWN_ATTESTATION` when given, and compares with slot 22 read before
   the upgrade; `MODE=verify` compares with the step-1 [slot-22 scan](#records-scan) (without it, the absence check
-  on a v1 snapshot and no record check on a v2 one).
+  on a v1 snapshot; on a v2 snapshot a failing `… its record is NOT checked …` line).
 - `MODE=verify` only, for the attestations of the window: `getReplacementUID(oldUid)` = `newUid` for every
   `EnergyReplaced`, `getAttestedPeriodStartUID(p, from)` and `getAttestedPeriodUID(p, from, to)` = the last UID
   the events put there, `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and
@@ -721,8 +726,9 @@ compare).
   proxy runs neither: compare its address with the `registryImpl` of the previous upgrade record); take step 1 with
   the [slot-22 scan](#records-scan): a UID replaced in the window but attested before the snapshot is then checked
   against its snapshot record (a v2 unit: period end and subtracted energy; a v1 unit: still no record), and
-  `KNOWN_ATTESTATION` against its exact record. Without the scan such a UID cannot be told apart (listed as not
-  checked in the `… not derivable` line, which passes) and `KNOWN_ATTESTATION` checks only `getAttestedPeriodUID`.
+  `KNOWN_ATTESTATION` against its exact record. The scan is required here: without it such a UID cannot be told
+  apart and fails the `… not derivable` line, and a `KNOWN_ATTESTATION` the window did not record fails
+  `KNOWN_ATTESTATION: its record is NOT checked …`; both need a by-hand check of slot 22 at the snapshot block.
   The dry run (step 3) supports v2 → v2.x too: on a proxy that answers the v2 views its pre-upgrade attestation is
   a recorded v2 unit, and the live suspensions, proposals and records are expected unchanged (`DEMO_BASE=v2` rehearses
   it locally).

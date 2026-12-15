@@ -760,7 +760,9 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
     it("v2 -> v2.x: the snapshot of a v2 proxy verifies with v2 rules before the Upgraded", async function () {
       const { connection, stack, provider, resolver } = await v2Proxy();
       const { registry, attester, owner, signers } = stack;
-      const before = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], await provider.getBlockNumber(), [attester.address]);
+      const block = await provider.getBlockNumber();
+      const before = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], block, [attester.address], 3, { recordsFromBlock: 0 });
+      const noScan = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], block, [attester.address]);
       // v2 activity before the upgrade: accept the pending proposals, a replacement of a v2 unit
       const pre = await registry.getAttestedPeriodStartUID(1, 1000);
       await registry.connect(signers[7]).acceptWatcherOwnership(1);
@@ -771,13 +773,40 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       await upgradeToV2(connection, stack); // the "v2.x" implementation
       await registry.connect(signers[5]).acceptProjectTransfer(1, 2);
       await attest(stack, attester, 1, 1060, [5n]);
-      const result = await verifyAgainstSnapshot(provider, abi, before, await provider.getBlockNumber(), {
-        knownAttestation: { projectId: "1", fromTimestamp: "1000", toTimestamp: "1060", uid: (await registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase() },
-      });
+      const knownAttestation = { projectId: "1", fromTimestamp: "1000", toTimestamp: "1060", uid: (await registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase() };
+      const result = await verifyAgainstSnapshot(provider, abi, before, await provider.getBlockNumber(), { knownAttestation });
       expect(result.replay.problems).to.deep.equal([]);
       expect(result.mismatches).to.deep.equal([]);
       expect(failed(result.checks)).to.deep.equal([]);
+      expect(result.checks.map(([l]) => l)).to.include("KNOWN_ATTESTATION: getAttestationRecord(uid) = (1060, 600) of its event in the window");
       expect(result.after.values["watcher:2"]).to.deep.include({ owner: signers[5].address, projects: ["2", "1"], generated: "605" });
+      // Without the scan (required on v2) the replaced pre-snapshot v2 unit cannot be checked: that line fails.
+      const unscanned = await verifyAgainstSnapshot(provider, abi, noScan, await provider.getBlockNumber());
+      expect(failed(unscanned.checks)).to.deep.equal([
+        `slot-22 record known from the snapshot for every UID older than the snapshot that the window replaced (1 not derivable, v2 snapshot without a slot-22 scan (RECORDS_FROM_BLOCK unset, required on v2): check their record by hand (docs/UPGRADE-v2.md section 5): ${pre.toLowerCase()})`,
+      ]);
+    });
+
+    it("v2 snapshot: a KNOWN_ATTESTATION older than the snapshot and outside the scan fails as not checked", async function () {
+      const { connection, stack, provider, resolver } = await v2Proxy();
+      const uid = (await stack.registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase();
+      const known = { projectId: "1", fromTimestamp: "1000", toTimestamp: "1060", uid };
+      const from = (await provider.getBlockNumber()) + 1;
+      await stack.registry.connect(stack.watcherOwner).setProjectMetadataURI(1, "ipfs://x");
+      const block = await provider.getBlockNumber();
+      const scanned = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], block, [], 3, { recordsFromBlock: from });
+      const covered = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], block, [], 3, { recordsFromBlock: 0 });
+      const noScan = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], block);
+      await upgradeToV2(connection, stack);
+      const at = await provider.getBlockNumber();
+      const verify = (snap: Snapshot) => verifyAgainstSnapshot(provider, abi, snap, at, { knownAttestation: known }).then((r) => failed(r.checks));
+      expect(await verify(scanned)).to.deep.equal([
+        `KNOWN_ATTESTATION: its record is NOT checked: the uid is outside the snapshot's slot-22 scan (from block ${from}); check getAttestationRecord(uid) by hand`,
+      ]);
+      expect(await verify(noScan)).to.deep.equal([
+        "KNOWN_ATTESTATION: its record is NOT checked: the uid is outside the snapshot's slot-22 scan (RECORDS_FROM_BLOCK unset); check getAttestationRecord(uid) by hand",
+      ]);
+      expect(await verify(covered)).to.deep.equal([]);
     });
 
     describe("slot 22: records derived from the snapshot's event scan (RECORDS_FROM_BLOCK)", function () {
