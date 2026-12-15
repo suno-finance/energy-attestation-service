@@ -9,6 +9,8 @@ import type { NetworkConnection } from "hardhat/types/network.js";
 import { attest, deployStack, upgradeToV2 } from "./helpers.js";
 import { getStorageLayout, mappingSlot } from "./storageLayout.js";
 import {
+  attesterAddedTopics,
+  attesterAddresses,
   classifyImplementation,
   compareValues,
   intFromEnv,
@@ -432,6 +434,15 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       expect(replayEvents(iface, base(), [foreign]).problems).to.deep.equal([`block 7 log 2: unrecognised event topic 0x${"ab".repeat(32)}`]);
       expect(replayEvents(iface, base(), [log("ProjectDeregistered", [9])]).problems).to.deep.equal(["block 5 log 0: project 9 is not in the expected state"]);
     });
+  });
+
+  it("probe addresses can be derived from every attester ever added", async function () {
+    const { stack, provider, before } = await v1WithActivity();
+    await stack.registry.connect(stack.watcherOwner).addWatcherAttester(1, stack.signers[8].address);
+    await stack.registry.connect(stack.watcherOwner).removeWatcherAttester(1, stack.signers[8].address);
+    const logs = await registryLogs(provider, before.meta.proxy, 0, await provider.getBlockNumber(), 5, attesterAddedTopics(iface));
+    expect(logs.map((l) => iface.parseLog(l)!.name)).to.deep.equal(["AttesterAdded", "AttesterAdded", "WatcherAttesterAdded"]);
+    expect(attesterAddresses(iface, logs)).to.deep.equal([stack.attester.address, stack.signers[8].address].sort());
   });
 
   it("helpers: integer env values, bounded concurrency, log chunk guard, code classification", async function () {

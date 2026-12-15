@@ -2,10 +2,12 @@
 // Used by scripts/registry-v2-snapshot.ts and tested in test/RegistrySnapshot.test.ts. Every function here only
 // performs eth_call, eth_getStorageAt, eth_getCode, eth_getLogs and eth_blockNumber; nothing is signed or sent.
 //
-// Verification model: the snapshot values plus every registry event logged after the snapshot block are replayed
-// into the EXPECTED state (replayEvents); every value read at the verification block must equal it, field by field.
-// Nothing is skipped: an event changes exactly the fields the contract changes, so a write without an event (or an
-// event the replay does not know) is reported.
+// Verification model: the registry events logged after the snapshot block are replayed onto the snapshot values
+// into the EXPECTED state (replayEvents), and each event is checked against the state it applies to; every value
+// read at the verification block must equal the expected one, field by field. Coverage is limited to what the
+// snapshot records: attester rights only for the probe addresses (none by default), isAuthorizedResolver only for
+// the snapshot's resolvers, and no v2-only storage (per-UID records, period starts, replacement links) apart from
+// the optional KNOWN_ATTESTATION checks.
 import { Contract, Interface, ZeroAddress, ZeroHash, getAddress, type ContractRunner, type InterfaceAbi, type Log, type Provider } from "ethers";
 import { normalizeRuntime, sameBytes32 } from "./dry-run-lib.js";
 
@@ -466,14 +468,36 @@ export function compareValues(expected: Record<string, unknown>, actual: Record<
 }
 
 /** Reads every registry log in [fromBlock, toBlock] in chunks (public RPCs cap the eth_getLogs range). */
-export async function registryLogs(provider: Provider, proxy: string, fromBlock: number, toBlock: number, chunk: number): Promise<Log[]> {
+export async function registryLogs(
+  provider: Provider,
+  proxy: string,
+  fromBlock: number,
+  toBlock: number,
+  chunk: number,
+  topics?: Array<string | string[] | null>
+): Promise<Log[]> {
   if (!Number.isSafeInteger(chunk) || chunk < 1) throw new Error(`log chunk must be a positive integer, got ${chunk}`);
   const logs: Log[] = [];
   for (let start = fromBlock; start <= toBlock; start += chunk) {
     const end = Math.min(toBlock, start + chunk - 1);
-    logs.push(...(await provider.getLogs({ address: proxy, fromBlock: start, toBlock: end })));
+    logs.push(...(await provider.getLogs({ address: proxy, fromBlock: start, toBlock: end, ...(topics ? { topics } : {}) })));
   }
   return logs.sort(byLogPosition);
+}
+
+/** topics[0] filter for the events that grant attester rights (per project and watcher-wide). */
+export function attesterAddedTopics(iface: Interface): Array<string[]> {
+  return [[iface.getEvent("AttesterAdded")!.topicHash, iface.getEvent("WatcherAttesterAdded")!.topicHash]];
+}
+
+/** Every address ever granted attester rights in these logs (checksummed, unique, sorted): candidate probes. */
+export function attesterAddresses(iface: Interface, logs: Log[]): string[] {
+  const found = new Set<string>();
+  for (const log of logs) {
+    const parsed = iface.parseLog(log);
+    if (parsed?.name === "AttesterAdded" || parsed?.name === "WatcherAttesterAdded") found.add(getAddress(parsed.args.attester));
+  }
+  return [...found].sort();
 }
 
 /** v2 checks of section 4 that are not plain before/after comparisons. */

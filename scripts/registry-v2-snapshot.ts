@@ -2,7 +2,7 @@
 // (docs/UPGRADE-v2.md §3 steps 1 and 6, and §4). No signer, no private key: it only reads through RPC_URL.
 //
 //   MODE=snapshot RPC_URL=<rpc> [REGISTRY_ADDRESS=0x...] [RESOLVER_ADDRESS=0x...] [SNAPSHOT_FILE=path] \
-//     [PROBE_ADDRESSES=0xA,0xB] \
+//     [PROBE_ADDRESSES=0xA,0xB] [PROBE_FROM_BLOCK=<proxy deployment block>] \
 //     npx hardhat run scripts/registry-v2-snapshot.ts
 //   MODE=verify   RPC_URL=<rpc> SNAPSHOT_FILE=path [NEW_IMPLEMENTATION=0x...] [KNOWN_ATTESTATION=p,from,to,uid] \
 //     npx hardhat run scripts/registry-v2-snapshot.ts
@@ -13,7 +13,9 @@
 //   (Polygon 137, Celo 42220, Amoy 80002); empty values count as unset.
 // - PROBE_ADDRESSES (snapshot only, optional): addresses whose isWatcherAttester / isProjectAttester rights
 //   are recorded for every watcher and project (attester sets have no enumeration view); verify reuses them.
-// - LOG_CHUNK (verify only, default 2000, integer >= 1): block range of each eth_getLogs call.
+//   PROBE_FROM_BLOCK adds every address ever named by AttesterAdded / WatcherAttesterAdded since that block.
+//   With no probes, attester rights are NOT recorded or compared (a warning is printed).
+// - LOG_CHUNK (default 2000, integer >= 1): block range of each eth_getLogs call.
 // - CONFIRMATIONS (default 32, integer >= 0): both modes read at latest block - CONFIRMATIONS, so a reorg of
 //   the newest blocks cannot change the pinned block. CONCURRENCY (default 8, integer >= 1): parallel eth_calls.
 //   Reads are pinned to that block: if the RPC prunes state older than ~128 blocks (about 4 min on Polygon,
@@ -23,9 +25,11 @@
 //   EIP-1967 implementation slot (the v1 implementation: the ROLLBACK TARGET) and whether its code is the v1
 //   baseline of this repository, and writes it to SNAPSHOT_FILE (default
 //   registry-snapshot-<chainId>-<block>.json, git-ignored). Keep that file with the upgrade record.
-// - verify: re-reads the same values at the pinned block, replays every registry event logged since the
-//   snapshot block onto the snapshot (the expected state) and compares every field: nothing is skipped. An
-//   event the replay cannot apply fails the run. Then the v2 checks: implementation changed, exactly one
+// - verify: re-reads the same values at the pinned block, replays the registry events logged since the
+//   snapshot block onto the snapshot (the expected state), checking each event against the state it applies to,
+//   and compares every recorded field. An event that does not fit the expected state fails the run. Not compared:
+//   attester rights of non-probe addresses, resolvers other than the snapshot's, and v2-only storage (records,
+//   period starts, replacement links) apart from KNOWN_ATTESTATION. Then the v2 checks: implementation changed, exactly one
 //   Upgraded (to it) and no Initialized since the snapshot, the resolver authorized at the upgrade block,
 //   pending admin / pending watcher owners / suspensions as the v2 events say (0x0 / false otherwise), new
 //   views answer, getProjectContext matches getProject, new implementation code = contracts/EnergyRegistry.sol
@@ -34,14 +38,17 @@
 // or RPC error (nothing was verified).
 import hre from "hardhat";
 import { readFileSync, writeFileSync } from "node:fs";
-import { JsonRpcProvider, type InterfaceAbi } from "ethers";
+import { Interface, JsonRpcProvider, getAddress, type InterfaceAbi } from "ethers";
 import { NETWORK_BY_CHAIN_ID, parseKnownAttestation, remoteChainId } from "./dry-run-lib.js";
 import {
   EXIT,
   classifyImplementation,
   DEFAULTS,
+  attesterAddedTopics,
+  attesterAddresses,
   intFromEnv,
   readRegistryState,
+  registryLogs,
   verifyAgainstSnapshot,
   type CodeCandidate,
   type Snapshot,
@@ -92,8 +99,24 @@ async function main(): Promise<number> {
     if (!proxy || !resolver) {
       throw new UsageError(`Chain ${chainId} is not in deployment-addresses.json: set REGISTRY_ADDRESS and RESOLVER_ADDRESS.`);
     }
-    const probes = (env("PROBE_ADDRESSES") ?? "").split(",").map((a) => a.trim()).filter((a) => a !== "");
     const block = await pinnedBlock();
+    const probes = (env("PROBE_ADDRESSES") ?? "").split(",").map((a) => a.trim()).filter((a) => a !== "").map((a) => getAddress(a));
+    const probeFrom = env("PROBE_FROM_BLOCK");
+    if (probeFrom !== undefined) {
+      let from: number;
+      try {
+        from = intFromEnv("PROBE_FROM_BLOCK", probeFrom, 0, 0);
+      } catch (error) {
+        throw new UsageError((error as Error).message);
+      }
+      const logs = await registryLogs(provider, proxy, from, block, logChunk, attesterAddedTopics(new Interface(abi)));
+      const derived = attesterAddresses(new Interface(abi), logs);
+      console.log(`PROBE_FROM_BLOCK=${from}: ${derived.length} address(es) ever added as attesters`);
+      for (const a of derived) if (!probes.includes(a)) probes.push(a);
+    }
+    if (probes.length === 0) {
+      console.log("WARNING: no probe addresses: attester rights will NOT be recorded or compared (set PROBE_ADDRESSES or PROBE_FROM_BLOCK).");
+    }
     const snapshot = await readRegistryState(provider, abi, proxy, [resolver], block, probes, concurrency);
     const kind = await implementationKind(provider, snapshot.meta.implementation);
     const file = env("SNAPSHOT_FILE") ?? `registry-snapshot-${chainId}-${block}.json`;
