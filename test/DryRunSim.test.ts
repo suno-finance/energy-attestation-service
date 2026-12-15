@@ -82,6 +82,33 @@ describe("Dry-run simulation (scripts/dry-run-sim.ts)", function () {
     expect(lines.join("\n")).to.match(/watcher 2 suspended \(slot 23\); watcher 1 pending owner .* \(slot 24\); pending energy type admin .* \(slot 25\); project 1 pending transfer 1 -> 2 by .* \(slot 26\)/);
   });
 
+  describe("a v2 slot changed by the upgrade transaction itself fails exactly its line", function () {
+    // upgradeToAndCall(impl, call) delegatecalls `call` as the owner right after the switch: a stand-in for an
+    // implementation that moves or clears slots 23-26. The raw values read before the upgrade must not be matched.
+    const cases: Array<[string, (s: Stack) => [string, unknown[]], RegExp]> = [
+      ["slot 23 (suspension cleared)", () => ["unsuspendWatcher", [2]], /^isWatcherSuspended\(w\) \/ getPendingWatcherOwner\(w\) = slots 23-24 .*: watcher 2 suspended=false$/],
+      ["slot 24 (pending owner set)", (s) => ["transferWatcherOwnership", [3, s.signers[9].address]], /^isWatcherSuspended\(w\) \/ getPendingWatcherOwner\(w\) = slots 23-24 .*: watcher 3 pending owner 0x/],
+      ["slot 25 (pending admin replaced)", (s) => ["transferEnergyTypeAdmin", [s.signers[9].address]], /^getPendingEnergyTypeAdmin\(\) = slot 25 before the upgrade \(0x[0-9a-fA-F]{40}; found 0x[0-9a-fA-F]{40}\)$/],
+      ["slot 26 (project transfer proposed)", () => ["proposeProjectTransfer", [2, 1]], /^getPendingProjectTransfer\(p\) = slot 26 before the upgrade .*: project 2 \{"toWatcherId":"1"/],
+    ];
+    for (const [name, call, line] of cases) {
+      it(name, async function () {
+        const connection = await hre.network.connect();
+        const { stack } = await populated(connection, "EnergyRegistryV2Release");
+        // Watcher 3 and project 2 owned by the registry owner, so the owner-sent call can propose for them.
+        await stack.registry.connect(stack.owner).registerWatcher("W3");
+        await stack.registry.connect(stack.owner).registerProject(3, "P2", 1);
+        const impl = await (await (await connection.ethers.getContractFactory("EnergyRegistry")).deploy()).getAddress();
+        const [fn, args] = call(stack);
+        const data = stack.registry.interface.encodeFunctionData("upgradeToAndCall", [impl, stack.registry.interface.encodeFunctionData(fn, args)]);
+        const result = await simulateUpgrade(connection, await dryRunStack(stack), { newImplementation: impl, data, maxIds: 200n });
+        const failing = failed(result.checks);
+        expect(failing, failing.join("\n")).to.have.length(1);
+        expect(failing[0]).to.match(line);
+      });
+    }
+  });
+
   it("an upgrade that does not install the given implementation fails the implementation checks", async function () {
     const connection = await hre.network.connect();
     const { stack } = await populated(connection, "EnergyRegistryV1");
