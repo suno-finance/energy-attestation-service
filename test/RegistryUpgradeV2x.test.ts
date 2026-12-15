@@ -153,7 +153,8 @@ describe("Registry upgrade v2 release -> v2.x (this tree)", function () {
     const V1 = await connection.ethers.getContractFactory("EnergyRegistryV1");
     let refused = "";
     await api.validateUpgrade(Base, V1, UPGRADE_OPTS).catch((error: Error) => (refused = error.message));
-    expect(refused).to.match(/_pendingProjectTransfers|Deleted|storage/i);
+    expect(refused).to.match(/New storage layout is incompatible/);
+    expect(refused).to.match(/Deleted `_attestationRecords`/);
   });
 
   it("(c) a populated release proxy upgraded in place keeps every view, records and pending state included", async function () {
