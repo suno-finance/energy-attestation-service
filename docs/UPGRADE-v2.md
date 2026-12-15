@@ -362,7 +362,7 @@ and 6: `PRIVATE_KEY_*` from `.env` end up in the environment, but nothing reads 
 leftover `REGISTRY_ADDRESS`, `RESOLVER_ADDRESS`, `EAS_ADDRESS` or `SCHEMA_UID` in `.env` (for example from Amoy)
 silently overrides the `deployment-addresses.json` defaults on another chain, and so does any other variable these
 scripts read (`NEW_IMPLEMENTATION`, `SNAPSHOT_FILE`, `KNOWN_ATTESTATION`, `PROBE_ADDRESSES`, `PROBE_FROM_BLOCK`, `RECORDS_FROM_BLOCK`,
-`MODE`, `BLOCK`, `CONFIRMATIONS`, `LOG_CHUNK`, `CONCURRENCY`, `MAX_IDS`, `FORK_URL`, `RPC_URL`). The scripts must run from the
+`MODE`, `DEMO_BASE`, `BLOCK`, `CONFIRMATIONS`, `LOG_CHUNK`, `CONCURRENCY`, `MAX_IDS`, `FORK_URL`, `RPC_URL`). The scripts must run from the
 repository root (they read `abi/` and `deployment-addresses.json` relative to it), which is where `.env` lives: move
 `.env` aside for these steps, or set every variable explicitly in the shell, and check the proxy and chain id each
 script prints.
@@ -500,27 +500,34 @@ script prints.
    The script checks the implementation has code, returns the UUPS `proxiableUUID`, and runs the same
    runtime bytecode as `contracts/EnergyRegistry.sol` in this tree (immutables and metadata hash masked);
    prints the transaction (`chainId`, `to` = proxy, `value` = 0, `data`, `operation` = 0 / CALL). Then, on the
-   fork only: a throwaway impersonated account registers a watcher and a project and submits one attestation
-   through EAS **under v1** (the known v1 attestation); the owner is impersonated and the upgrade executes; every
-   check of section 4 runs; finally a new attestation and a replacement of the v1 attestation go **through EAS
-   under v2** and their records, totals and chain tip are checked. Exit code 0 = every check passed, 1 = a check
-   failed or the script stopped with an error.
+   fork only (`scripts/dry-run-sim.ts`): it prints whether the proxy answers the v2 views (`Registry version before
+   the upgrade: v1 | v2`); a throwaway impersonated account registers a watcher and a project and submits one
+   attestation through EAS **under the running implementation** (the pre-upgrade attestation: a v1 unit on a v1
+   proxy, a recorded v2 unit on a v2 proxy); slots 22–26 are read raw (`eth_getStorageAt`; the set slots 23–26 are
+   printed, with a `WARNING` on a v1 proxy, where an earlier v2 period left them); the owner is impersonated and the
+   upgrade executes; every check of section 4 runs, the v2 views compared with those raw values (all zero on a first
+   upgrade); finally a new attestation and a replacement of the pre-upgrade attestation go **through EAS under the
+   new implementation** and their records, totals and chain tip are checked. The same run therefore covers a first
+   upgrade, a re-upgrade after a rollback (section 5) and a v2 → v2.x upgrade (`test/DryRunSim.test.ts` runs all
+   three). Exit code 0 = every check passed, 1 = a check failed or the script stopped with an error.
    The resolver, EAS and schema UID are read from `deployment-addresses.json` for Polygon (137), Celo (42220)
    and Amoy (80002); override them with `RESOLVER_ADDRESS`, `EAS_ADDRESS`, `SCHEMA_UID`. `REGISTRY_ADDRESS` has no
    default here: with `FORK_URL` it is required. The script stops if
    the proxy, resolver or EAS address has no code. Optional
-   `KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid` adds the v1-lookup checks for a real attestation
-   (the uid is compared case-insensitively). The before/after comparison covers watcher and project IDs
+   `KNOWN_ATTESTATION=projectId,fromTimestamp,toTimestamp,uid` adds two checks for a real attestation:
+   `getAttestedPeriodUID` = uid, and `getAttestationRecord(uid)` = its slot-22 value read before the upgrade (none for
+   a v1 unit, its record for one recorded by a v2 period; the uid is compared case-insensitively). The before/after comparison covers watcher and project IDs
    1–`MAX_IDS` (default 200); when more exist, the script prints a `WARNING` naming the skipped range and the
    `MAX_IDS` value that covers all, and the affected check labels say `SOME IDS SKIPPED`. That is not a failure
    (exit code 0 if the covered IDs pass); rerun with the printed `MAX_IDS` (step 6 has no cap; the `MAX_IDS` bounds
    in section 4 apply to the dry run only).
-   Without `FORK_URL` it runs a self-contained local demo; without `NEW_IMPLEMENTATION` it deploys an
-   implementation on the fork only and the printed calldata is illustrative.
+   Without `FORK_URL` it runs a self-contained local demo (the v1 baseline behind a proxy; `DEMO_BASE=v2` puts the
+   [v2 release fixture](#v2x-storage-baseline) there instead, to rehearse v2 → v2.x); without `NEW_IMPLEMENTATION` it
+   deploys an implementation on the fork only and the printed calldata is illustrative.
    The fork starts at the latest block of `FORK_URL` when the script starts (no pinned block) and reads the remote
    state of that block lazily while it runs, so a full node that prunes it (~128 blocks, step 1) can fail mid-run with
    "missing trie node": use an archive RPC for `FORK_URL` if that happens. If the real resolver
-   is paused or not authorized, the v1 attestation on the fork reverts before the simulated upgrade, and the script
+   is paused or not authorized, the pre-upgrade attestation on the fork reverts before the simulated upgrade, and the script
    stops with exit 1: only the stack resolution, the code-presence checks of proxy, resolver and EAS, the
    implementation checks (code, `proxiableUUID`, bytecode) and the printed transaction exist at that point; the
    simulated upgrade and every section-4 check never ran. That reflects the network's
@@ -640,9 +647,12 @@ compare).
   accumulators, `getProjectLastTimestamp`, `getProjectMetadataURI` unchanged; for energy type ids 0–255:
   `isEnergyTypeRegistered`, `getEnergyTypeName` unchanged.
 - `isAuthorizedResolver(<resolver>)` = true at the upgrade block.
-- For a known v1 attestation `(projectId, from, to, uid)`: `getAttestedPeriodUID(projectId, from, to)` = `uid`,
-  `hasAttestationRecord(uid)` = false (v1 attestations have no record). The dry run uses the attestation it
-  created under v1 on the fork, plus `KNOWN_ATTESTATION` when given.
+- For a known attestation `(projectId, from, to, uid)`: `getAttestedPeriodUID(projectId, from, to)` = `uid`, and
+  its record unchanged by the upgrade: `hasAttestationRecord(uid)` = false for a v1 unit (no record), its
+  `getAttestationRecord(uid)` for one recorded by a v2 period. The dry run uses the attestation it created on the
+  fork under the running implementation, plus `KNOWN_ATTESTATION` when given, and compares with slot 22 read before
+  the upgrade; `MODE=verify` compares with the step-1 [slot-22 scan](#records-scan) (without it, the absence check
+  on a v1 snapshot and no record check on a v2 one).
 - `MODE=verify` only, for the attestations of the window: `getReplacementUID(oldUid)` = `newUid` for every
   `EnergyReplaced`, `getAttestedPeriodStartUID(p, from)` and `getAttestedPeriodUID(p, from, to)` = the last UID
   the events put there, `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and
@@ -651,15 +661,16 @@ compare).
   with the step-1 [slot-22 scan](#records-scan), `getAttestationRecord(uid)` unchanged for every scanned UID and each
   older UID the window replaced checked against its snapshot record.
 - For project IDs 1–`MAX_IDS`: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
-- New views answer, with the fresh-state values: `isWatcherSuspended(w)` = false, `getPendingWatcherOwner(w)` =
-  `0x0` (the dry run checks watcher 1; `MODE=verify` checks every watcher), `getPendingEnergyTypeAdmin()` = `0x0`,
-  `getPendingProjectTransfer(p)` = `(0, 0, 0x0)` (`MODE=verify` only, every project), `hasAttestationRecord(0x0)` =
-  false. On the real chain a v2 event after the upgrade (`WatcherSuspended`, `*TransferStarted`,
-  `ProjectTransferProposed`, accept, cancel) legitimately changes them; `MODE=verify` expects exactly the snapshot's
-  raw slots 23–26 (all zero on a first upgrade) plus what those events say.
+- New views answer with what slots 23–26 held before the upgrade (all zero on a first upgrade: `isWatcherSuspended(w)`
+  = false, `getPendingWatcherOwner(w)` = `0x0`, `getPendingEnergyTypeAdmin()` = `0x0`, `getPendingProjectTransfer(p)`
+  = `(0, 0, 0x0)`; on a re-upgrade the leftovers of the earlier v2 period; on v2 → v2.x the live v2 state), and
+  `hasAttestationRecord(0x0)` = false. The dry run reads those slots raw just before its simulated upgrade and checks
+  watcher and project IDs 1–`MAX_IDS`. On the real chain a v2 event after the upgrade (`WatcherSuspended`,
+  `*TransferStarted`, `ProjectTransferProposed`, accept, cancel) legitimately changes them; `MODE=verify` checks every
+  watcher and project and expects exactly the snapshot's raw slots 23–26 plus what those events say.
 - `UPGRADE_INTERFACE_VERSION()` = `"5.0.0"`.
 - The next attestation through EAS succeeds and `getAttestationRecord(newUid)` returns its `(toTimestamp, energyWh)`
-  (the dry run also replaces the v1 attestation through EAS and checks `getAttestedPeriodUID`,
+  (the dry run also replaces its pre-upgrade attestation through EAS and checks `getAttestedPeriodUID`,
   `getReplacementUID`, the project total and the chain tip).
 
 ## 5. Rollback notes
@@ -710,9 +721,10 @@ compare).
   the [slot-22 scan](#records-scan): a UID replaced in the window but attested before the snapshot is then checked
   against its snapshot record (a v2 unit: period end and subtracted energy; a v1 unit: still no record), and
   `KNOWN_ATTESTATION` against its exact record. Without the scan such a UID cannot be told apart (listed as not
-  checked in the `… not derivable` line, which passes) and `KNOWN_ATTESTATION` checks only `getAttestedPeriodUID`. The dry run does not support v2 → v2.x: its "known v1
-  attestation" on a proxy that already runs v2 gets a record, so `hasAttestationRecord(uid) = false` fails; rely on
-  step 6 there.
+  checked in the `… not derivable` line, which passes) and `KNOWN_ATTESTATION` checks only `getAttestedPeriodUID`.
+  The dry run (step 3) supports v2 → v2.x too: on a proxy that answers the v2 views its pre-upgrade attestation is
+  a recorded v2 unit, and the live suspensions, proposals and records are expected unchanged (`DEMO_BASE=v2` rehearses
+  it locally).
 - Never upgrade to an implementation whose storage layout was not checked against v2
   (`test/RegistryUpgradeV2x.test.ts`, the storage-layout diff and `validateUpgrade` with the v2 release as the base). **The one exception is the rollback to the v1 implementation of
   the snapshot:** `validateUpgrade(v2 -> v1)` fails by design, because v1 drops the five v2 variables. The rollback is
@@ -748,20 +760,20 @@ compare).
   `isWatcherSuspended`. A same-block batch needs every holder in it; otherwise a stale pending address has the time
   between the two transactions to accept.
 - **Verifying a re-upgrade.** Repeat section 3 from step 0, with a fresh step-1 snapshot taken on the rolled-back v1
-  proxy, then steps 2–6 (`test/RegistrySnapshot.test.ts`, "re-upgrade"). Because the snapshot holds the raw slots
+  proxy with the [slot-22 scan](#records-scan) (`RECORDS_FROM_BLOCK` = the proxy's deployment block), then steps 2–6
+  (`test/RegistrySnapshot.test.ts` and `test/DryRunSim.test.ts`, "re-upgrade"). Because the snapshot holds the raw slots
   23–26, step 6 expects them: every slot you leave alone verifies cleanly (the watcher stays suspended, the proposal
   stays pending), every neutralization above verifies cleanly, and activity of a stale-suspended watcher during the
-  rollback window is not flagged (v1 rules apply before the `Upgraded`). What step 6 still reports:
-  - **A stale proposal accepted.** An accept of a proposal that came from the snapshot's raw slots and was not
+  rollback window is not flagged (v1 rules apply before the `Upgraded`). Per step:
+  - **Step 6: a stale proposal accepted.** An accept of a proposal that came from the snapshot's raw slots and was not
     renewed after the re-upgrade fails the replay line `every registry event in blocks … applied (…)` with the entry
     `… accepts a proposal left in storage by an earlier v2 period (stale since the rollback; …)`. That is a takeover
     by a stale proposal, not a tool limit; never accept it.
-  - **Step 3 (dry run).** Right after the simulated upgrade it checks watcher 1 and the admin with fixed expectations:
-    `[FAIL] isWatcherSuspended(1) = false` if watcher 1's slot 23 is set, `[FAIL] getPendingWatcherOwner(1) = 0x0`
-    if its slot 24 is set, `[FAIL] getPendingEnergyTypeAdmin() = 0x0` if slot 25 is set; the script then exits 1.
-    Neutralizing happens on the real chain after step 5, so these stay in the dry run; accept exactly those lines for
-    exactly the slots the step-1 snapshot lists.
-  - **Records from the first v2 period (slot 22).** Such a UID keeps its record. Take the step-1 snapshot with the
+  - **Step 3 (dry run)** has no by-design failures: it reads slots 22–26 raw before the simulated upgrade and expects
+    them back, so the stale suspensions and proposals and a first-period `KNOWN_ATTESTATION` pass, and it prints `WARNING: v1 proxy
+    with v2 slots set …` with the `Raw v2 slots 23-26 set before the upgrade` line; that list must match the step-1
+    snapshot's. Neutralizing still happens on the real chain right after step 5 (above).
+  - **Step 6: records from the first v2 period (slot 22).** Such a UID keeps its record. Take the step-1 snapshot with the
     [slot-22 scan](#records-scan) (`RECORDS_FROM_BLOCK` = the proxy's deployment block): it records slot 22 of every
     UID the events ever named, so step 6 checks a first-period UID that the re-upgrade window replaces against its
     record (nothing to accept by hand), checks that every scanned record is unchanged, and checks a

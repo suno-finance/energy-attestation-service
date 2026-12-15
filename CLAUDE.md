@@ -107,7 +107,8 @@ scripts/
   deploy.ts                       # Fresh stack: registry implementation + proxy + resolver, then authorizeResolver
   deploy-registry-v2-impl.ts      # v2 implementation only (no proxy change), for the upgrade
   registry-v2-snapshot.ts         # Read-only pre-upgrade snapshot / post-upgrade verify (RPC_URL, no signer)
-  upgrade-registry-dry-run.ts     # Upgrade rehearsal on an in-process chain or a fork
+  upgrade-registry-dry-run.ts     # Upgrade rehearsal on an in-process chain or a fork (v1 -> v2, re-upgrade, v2 -> v2.x)
+  dry-run-sim.ts                  # Its simulation and post-upgrade checks (tested in test/DryRunSim.test.ts)
   register-schema.ts              # Register schema on EAS SchemaRegistry
   attest.ts                       # Submit energy attestations
 test/                             # One file per area (resolver, registry v2, upgrade, gas, scripts); see npm test

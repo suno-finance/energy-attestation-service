@@ -17,6 +17,7 @@ write `n/a` where a step did not apply, never leave a field blank.
 | Snapshot block (`meta.blockNumber`) | <block> |
 | Snapshot file SHA-256 (`shasum -a 256 <file>`; file kept by the owner) | `<hash>` |
 | Snapshot `meta.registryVersion` / raw slots 23–26 set | `v1` / none |
+| Slot-22 scan (`storage.recordsFromBlock` / UIDs / with a record) | <block> / <n> / <m>, or `n/a` |
 | New implementation address (step 2) | `0x…` |
 | Implementation deploy tx (step 2) | `0x…` |
 | Explorer verification of the implementation | <link or `npx hardhat verify` output> |
@@ -58,4 +59,4 @@ write `n/a` where a step did not apply, never leave a field blank.
 
 ### Notes
 
-<anything unusual: accepted by-design failures (re-upgrade only), retries, RPC used, soak time before the next network>
+<anything unusual: lines checked by hand (only a `… not derivable` slot-22 line, with the record read at the snapshot block), retries, RPC used, soak time before the next network>
