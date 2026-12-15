@@ -5,10 +5,12 @@
 // Verification model: the registry events logged after the snapshot block are replayed onto the snapshot values
 // into the EXPECTED state (replayEvents), and each event is checked against the state it applies to; every value
 // read at the verification block must equal the expected one, field by field, and the v2 attestation storage the
-// window's events wrote (replacement links, period starts, records of v2 attestations) is read back. Coverage is
+// window's events wrote (replacement links, period starts and periods, records of v2 attestations, and the absence
+// of records and links where the events put none) is read back. Coverage is
 // limited to what the snapshot records: attester rights only for the probe addresses (none by default),
 // isAuthorizedResolver only for the snapshot's resolvers, and attestation storage only where an event of the window
-// wrote it (plus the optional KNOWN_ATTESTATION checks). replayEvents lists what an event check cannot see.
+// wrote it (plus the optional KNOWN_ATTESTATION checks); ids at or above the next watcher / project id are never
+// read. replayEvents lists what an event check cannot see.
 import { Contract, Interface, ZeroAddress, ZeroHash, getAddress, type ContractRunner, type InterfaceAbi, type Log, type Provider } from "ethers";
 import { normalizeRuntime, sameBytes32 } from "./dry-run-lib.js";
 
@@ -187,10 +189,17 @@ export interface V2Expectations {
 export interface AttestationExpectations {
   /** Every EnergyReplaced of the window, in log order: getReplacementUID(oldUid) must be newUid. */
   replacements: Array<{ oldUid: string; newUid: string }>;
-  /** "projectId:fromTimestamp" -> the last UID the window put there: getAttestedPeriodStartUID must return it. */
-  periodStarts: Record<string, string>;
+  /**
+   * "projectId:fromTimestamp" -> the last UID the window put there and its end: getAttestedPeriodStartUID must
+   * return uid, and getAttestedPeriodUID(projectId, fromTimestamp, toTimestamp) too (legacy map for v1 units).
+   */
+  periodStarts: Record<string, { uid: string; toTimestamp: string }>;
   /** UIDs introduced after the upgrade: getAttestationRecord(uid) must be (toTimestamp, energyWh). */
   records: Array<{ uid: string; toTimestamp: string; energyWh: string }>;
+  /** UIDs that must have no v2 record: introduced before the upgrade, or replaced without being introduced after it. */
+  withoutRecord: string[];
+  /** UIDs introduced in the window and never replaced in it: getReplacementUID must be 0x0. */
+  unreplaced: string[];
 }
 
 export interface Replay {
@@ -232,7 +241,9 @@ const byLogPosition = (x: Log, y: Log) => x.blockNumber - y.blockNumber || x.ind
  * watcher owner that acts and is restored before the verification block goes unseen); a forged value that a later
  * event overwrites without stating the previous one (metadata URI, resolver authorization, a v1
  * EnergyTypeRegistered over a registered type, attester rights of non-probe addresses); the occupant, project,
- * period and energy of a UID older than the snapshot, beyond what the contract itself enforces on replacement.
+ * period and energy of a UID older than the snapshot, beyond what the contract itself enforces on replacement: the
+ * oldEnergyWh a replacement of such a UID subtracts is trusted as emitted (a v2 record forged on it is caught by the
+ * hasAttestationRecord absence check only if it is still there at the verification block).
  */
 export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): Replay {
   const expected = JSON.parse(JSON.stringify(before.values)) as Record<string, unknown>;
@@ -243,7 +254,8 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
   // UIDs introduced in the window (lower-case) -> where and with what energy; older UIDs are not in the snapshot.
   const introduced = new Map<string, { projectId: string; from: string; to: string; energyWh: bigint }>();
   const replacedBy = new Map<string, string>(); // every oldUid replaced in the window -> its newUid
-  const attestations: AttestationExpectations = { replacements: [], periodStarts: {}, records: [] };
+  const v2Introduced = new Set<string>(); // UIDs introduced after the upgrade (they carry a v2 record)
+  const attestations: AttestationExpectations = { replacements: [], periodStarts: {}, records: [], withoutRecord: [], unreplaced: [] };
   let upgraded = false;
   let initialized = 0;
   let applied = 0;
@@ -277,8 +289,11 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
     expect(!v2.suspended[String(watcherId)], `${at}: ${what} but watcher ${watcherId} is suspended in the expected state`);
   const introduce = (uid: string, projectId: string, from: string, to: string, energyWh: bigint) => {
     introduced.set(uid, { projectId, from, to, energyWh });
-    attestations.periodStarts[`${projectId}:${from}`] = uid;
-    if (upgraded) attestations.records.push({ uid, toTimestamp: to, energyWh: energyWh.toString() });
+    attestations.periodStarts[`${projectId}:${from}`] = { uid, toTimestamp: to };
+    if (upgraded) {
+      v2Introduced.add(uid);
+      attestations.records.push({ uid, toTimestamp: to, energyWh: energyWh.toString() });
+    }
   };
   const setAttester = (rights: boolean[], address: string, added: boolean, at: string, what: string) => {
     const i = probeIndex(address);
@@ -476,7 +491,7 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         const [projectId, from, to] = [a.projectId.toString(), a.fromTimestamp.toString(), a.toTimestamp.toString()];
         const earlier = replacedBy.get(oldUid);
         expect(earlier === undefined, `${at}: EnergyReplaced of ${a.oldUid} but it was already replaced by ${earlier} in the window`);
-        const occupant = attestations.periodStarts[`${projectId}:${from}`];
+        const occupant = attestations.periodStarts[`${projectId}:${from}`]?.uid;
         expect(occupant === undefined || occupant === oldUid, `${at}: EnergyReplaced of ${a.oldUid} but the expected UID at project ${projectId} period start ${from} is ${occupant}`);
         const known = introduced.get(oldUid);
         if (known) {
@@ -497,6 +512,8 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         problems.push(`${at}: event ${parsed.name} is not handled by the replay`);
     }
   }
+  attestations.withoutRecord = [...new Set([...introduced.keys(), ...replacedBy.keys()])].filter((uid) => !v2Introduced.has(uid));
+  attestations.unreplaced = [...introduced.keys()].filter((uid) => !replacedBy.has(uid));
   return { expected, v2, attestations, upgrades, initialized, problems, applied };
 }
 
@@ -640,7 +657,7 @@ async function postUpgradeChecks(
   }
   checks.push(["getProjectContext(p) matches getProject(p) for every project", contextOk]);
   // Attestation storage written in the window (v2-only views; also covers UIDs older than the snapshot).
-  const { replacements, periodStarts, records } = replay.attestations;
+  const { replacements, periodStarts, records, withoutRecord, unreplaced } = replay.attestations;
   const replacementIssues: string[] = [];
   for (const r of replacements) {
     const found = await call("getReplacementUID", r.oldUid);
@@ -651,14 +668,21 @@ async function postUpgradeChecks(
     replacementIssues.length === 0,
   ]);
   const startIssues: string[] = [];
-  for (const [key, uid] of Object.entries(periodStarts)) {
+  const periodIssues: string[] = [];
+  for (const [key, { uid, toTimestamp }] of Object.entries(periodStarts)) {
     const [projectId, from] = key.split(":");
     const found = await call("getAttestedPeriodStartUID", projectId, from);
     if (!sameBytes32(found, uid)) startIssues.push(`project ${projectId} start ${from} = ${found}, events say ${uid}`);
+    const period = await call("getAttestedPeriodUID", projectId, from, toTimestamp);
+    if (!sameBytes32(period, uid)) periodIssues.push(`project ${projectId} [${from}, ${toTimestamp}) = ${period}, events say ${uid}`);
   }
   checks.push([
     `getAttestedPeriodStartUID = the last UID the events put at each of the ${Object.keys(periodStarts).length} period start(s) written since the snapshot${startIssues.length ? ": " + startIssues.join("; ") : ""}`,
     startIssues.length === 0,
+  ]);
+  checks.push([
+    `getAttestedPeriodUID(p, from, to) = that UID for each of those period start(s) (v1 units: legacy period map)${periodIssues.length ? ": " + periodIssues.join("; ") : ""}`,
+    periodIssues.length === 0,
   ]);
   const recordIssues: string[] = [];
   for (const r of records) {
@@ -670,6 +694,21 @@ async function postUpgradeChecks(
   checks.push([
     `getAttestationRecord(uid) = (toTimestamp, energyWh) of the event for the ${records.length} attestation(s) since the upgrade${recordIssues.length ? ": " + recordIssues.join("; ") : ""}`,
     recordIssues.length === 0,
+  ]);
+  const presentRecords: string[] = [];
+  for (const uid of withoutRecord) if ((await call("hasAttestationRecord", uid)) !== false) presentRecords.push(uid);
+  checks.push([
+    `hasAttestationRecord(uid) = false for the ${withoutRecord.length} UID(s) of the window that v2 never recorded (introduced before the upgrade, or replaced without being introduced after it)${presentRecords.length ? ": " + presentRecords.join(", ") : ""}`,
+    presentRecords.length === 0,
+  ]);
+  const linked: string[] = [];
+  for (const uid of unreplaced) {
+    const found = await call("getReplacementUID", uid);
+    if (!sameBytes32(found, ZeroHash)) linked.push(`${uid} -> ${found}`);
+  }
+  checks.push([
+    `getReplacementUID(uid) = 0x0 for the ${unreplaced.length} UID(s) introduced in the window and not replaced in it${linked.length ? ": " + linked.join("; ") : ""}`,
+    linked.length === 0,
   ]);
   if (opts.knownAttestation) {
     const k = opts.knownAttestation;

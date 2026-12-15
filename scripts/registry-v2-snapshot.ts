@@ -33,8 +33,8 @@
 //   registry-snapshot-lib.ts). Then the v2 checks: implementation changed, exactly one
 //   Upgraded (to it) and no Initialized since the snapshot, the resolver authorized at the upgrade block,
 //   pending admin / pending watcher owners / suspensions as the v2 events say (0x0 / false otherwise), new
-//   views answer, getProjectContext matches getProject, replacement links / period starts / v2 records match the
-//   window's EnergyAttested and EnergyReplaced events, new implementation code = contracts/EnergyRegistry.sol
+//   views answer, getProjectContext matches getProject, replacement links / period starts / periods / v2 records
+//   (and their absence) match the window's EnergyAttested and EnergyReplaced events, new implementation code = contracts/EnergyRegistry.sol
 //   of the checked-out commit, optional NEW_IMPLEMENTATION and KNOWN_ATTESTATION.
 // Exit codes: 0 = pass (snapshot written / all checks passed); 1 = a check failed; 2 = usage, configuration
 // or RPC error (nothing was verified).

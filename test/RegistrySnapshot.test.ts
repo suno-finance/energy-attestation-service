@@ -348,32 +348,90 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
   });
 
   describe("v2 attestation storage written in the window is read back (a forged slot with no later event fails)", function () {
-    const cases: Array<[string, RegExp]> = [
-      ["_replacedBy", /^getReplacementUID\(oldUid\) = newUid for the 1 EnergyReplaced event\(s\)/],
-      ["_attestedPeriodStarts", /^getAttestedPeriodStartUID = the last UID the events put at each of the 1 period start\(s\)/],
-      ["_attestationRecords", /^getAttestationRecord\(uid\) = \(toTimestamp, energyWh\) of the event for the 2 attestation\(s\) since the upgrade/],
-    ];
-    for (const [label, pattern] of cases) {
-      it(`${label} forged after a legitimate replacement`, async function () {
-        const { connection, stack, provider, before } = await v1WithActivity();
-        await upgradeToV2(connection, stack);
-        const { uid: u1 } = await attest(stack, stack.attester, 1, 1060, [70n]);
-        const { uid: u2 } = await attest(stack, stack.attester, 1, 1060, [80n], { refUID: u1 });
-        expect(failed((await verifyNow(provider, before)).checks)).to.deep.equal([]);
-        const base = BigInt((await getStorageLayout(hre, "EnergyRegistry")).storage.find((x) => x.label === label)!.slot);
-        const slot = {
-          _replacedBy: mappingSlot("bytes32", u1, base),
-          _attestedPeriodStarts: mappingSlot("uint64", 1060, mappingSlot("uint64", 1, base)),
-          _attestationRecords: mappingSlot("bytes32", u2, base),
-        }[label]!;
-        const value = label === "_attestationRecords" ? "0x" + (1n).toString(16).padStart(48, "0") + (1120n).toString(16).padStart(16, "0") : u1.replace(/.$/, "f");
-        await setStorage(connection, stack.proxyAddress, slot, value);
-        const result = await verifyNow(provider, before);
-        expect(result.replay.problems).to.deep.equal([]);
-        expect(failed(result.checks)).to.have.length(1);
-        expect(failed(result.checks)[0]).to.match(pattern);
-      });
+    const word = (v: bigint) => "0x" + v.toString(16).padStart(64, "0");
+    const record = (to: bigint, energyWh: bigint) => "0x" + energyWh.toString(16).padStart(48, "0") + to.toString(16).padStart(16, "0");
+    const slotBase = async (label: string) => BigInt((await getStorageLayout(hre, "EnergyRegistry")).storage.find((x) => x.label === label)!.slot);
+    /** Runs `activity`, checks verify passes, applies `forge` (no event), then returns the failed checks. */
+    async function forgedAfter(
+      activity: (c: Awaited<ReturnType<typeof v1WithActivity>>) => Promise<Record<string, string>>,
+      forge: (c: Awaited<ReturnType<typeof v1WithActivity>>, uids: Record<string, string>) => Promise<void>
+    ) {
+      const c = await v1WithActivity();
+      const uids = await activity(c);
+      expect(failed((await verifyNow(c.provider, c.before)).checks)).to.deep.equal([]);
+      await forge(c, uids);
+      const result = await verifyNow(c.provider, c.before);
+      expect(result.replay.problems).to.deep.equal([]);
+      expect(result.mismatches).to.deep.equal([]);
+      return failed(result.checks);
     }
+    const v2Replacement = async (c: Awaited<ReturnType<typeof v1WithActivity>>) => {
+      await upgradeToV2(c.connection, c.stack);
+      const { uid: u1 } = await attest(c.stack, c.stack.attester, 1, 1060, [70n]);
+      const { uid: u2 } = await attest(c.stack, c.stack.attester, 1, 1060, [80n], { refUID: u1 });
+      return { u1, u2 };
+    };
+    const v1WindowAttestation = async (c: Awaited<ReturnType<typeof v1WithActivity>>) => {
+      const { uid } = await attest(c.stack, c.stack.attester, 1, 1060, [70n]);
+      await upgradeToV2(c.connection, c.stack);
+      return { uid };
+    };
+    const set = async (c: Awaited<ReturnType<typeof v1WithActivity>>, label: string, slot: (base: bigint) => bigint, value: string) =>
+      setStorage(c.connection, c.stack.proxyAddress, slot(await slotBase(label)), value);
+
+    it("_replacedBy of a replaced UID", async function () {
+      const labels = await forgedAfter(v2Replacement, (c, u) => set(c, "_replacedBy", (b) => mappingSlot("bytes32", u.u1, b), u.u1.replace(/.$/, "f")));
+      expect(labels).to.have.length(1);
+      expect(labels[0]).to.match(/^getReplacementUID\(oldUid\) = newUid for the 1 EnergyReplaced event\(s\)/);
+    });
+
+    it("_attestedPeriodStarts of a replaced period", async function () {
+      const labels = await forgedAfter(v2Replacement, (c, u) => set(c, "_attestedPeriodStarts", (b) => mappingSlot("uint64", 1060, mappingSlot("uint64", 1, b)), u.u1.replace(/.$/, "f")));
+      expect(labels).to.have.length(2);
+      expect(labels[0]).to.match(/^getAttestedPeriodStartUID = the last UID the events put at each of the 1 period start\(s\)/);
+      expect(labels[1]).to.match(/^getAttestedPeriodUID\(p, from, to\) = that UID for each of those period start\(s\)/);
+    });
+
+    it("_attestationRecords of a v2 replacement", async function () {
+      const labels = await forgedAfter(v2Replacement, (c, u) => set(c, "_attestationRecords", (b) => mappingSlot("bytes32", u.u2, b), record(1120n, 1n)));
+      expect(labels).to.have.length(1);
+      expect(labels[0]).to.match(/^getAttestationRecord\(uid\) = \(toTimestamp, energyWh\) of the event for the 2 attestation\(s\) since the upgrade/);
+    });
+
+    it("legacy _attestedPeriods of a v1-window attestation", async function () {
+      const labels = await forgedAfter(v1WindowAttestation, (c) =>
+        set(c, "_attestedPeriods", (b) => mappingSlot("uint64", 1120, mappingSlot("uint64", 1060, mappingSlot("uint64", 1, b))), ZeroHash));
+      expect(labels).to.have.length(1);
+      expect(labels[0]).to.match(/^getAttestedPeriodUID\(p, from, to\) = that UID .*: project 1 \[1060, 1120\) = 0x0{64}, events say /);
+    });
+
+    it("a v2 record added to a v1-window attestation", async function () {
+      const labels = await forgedAfter(v1WindowAttestation, (c, u) => set(c, "_attestationRecords", (b) => mappingSlot("bytes32", u.uid, b), record(1120n, 5n)));
+      expect(labels).to.have.length(1);
+      expect(labels[0]).to.match(/^hasAttestationRecord\(uid\) = false for the 1 UID\(s\) of the window that v2 never recorded/);
+    });
+
+    it("a v2 record forged on a pre-snapshot UID, then a legitimate replacement subtracts the forged energy", async function () {
+      const labels = await forgedAfter(async (c) => {
+        await upgradeToV2(c.connection, c.stack);
+        return { pre: await c.stack.registry.getAttestedPeriodStartUID(1, 1000) };
+      }, async (c, u) => {
+        await set(c, "_attestationRecords", (b) => mappingSlot("bytes32", u.pre, b), record(1060n, 1n));
+        await attest(c.stack, c.stack.attester, 1, 1000, [600n], { refUID: u.pre }); // subtracts 1 instead of 500
+        expect(await c.stack.registry.getTotalGeneratedEnergy(1)).to.equal(1099n);
+      });
+      expect(labels).to.have.length(1);
+      expect(labels[0]).to.match(/^hasAttestationRecord\(uid\) = false for the 1 UID\(s\) .*: 0x/);
+    });
+
+    it("_replacedBy set on a current UID of the window", async function () {
+      const labels = await forgedAfter(async (c) => {
+        await upgradeToV2(c.connection, c.stack);
+        return { uid: (await attest(c.stack, c.stack.attester, 1, 1060, [70n])).uid };
+      }, (c, u) => set(c, "_replacedBy", (b) => mappingSlot("bytes32", u.uid, b), word(0xabn)));
+      expect(labels).to.have.length(1);
+      expect(labels[0]).to.match(/^getReplacementUID\(uid\) = 0x0 for the 1 UID\(s\) introduced in the window and not replaced in it: /);
+    });
   });
 
   describe("replayEvents: each event changes exactly its fields", function () {
