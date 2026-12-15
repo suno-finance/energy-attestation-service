@@ -159,7 +159,7 @@ The `energyType` is stored on the **project** (set once at registration, never c
 
 IDs 1–13 are pre-registered by `initialize()`. A dedicated **energy type admin** role (set to the initial owner in `initialize()`, transferable in two steps) can add or remove types without redeployment.
 
-- Add a type: `registry.registerEnergyType(id, name)` — energy type admin only. `id` must be 1–255 (`0` reverts with `InvalidEnergyType(0)`) and not currently registered (reverts with `EnergyTypeAlreadyRegistered(id)`; remove it first to rename). **Warning:** projects store only the numeric `energyType`, so removing an id and registering it again under a different meaning silently changes what every existing project of that id means. Only re-register an id to fix its spelling (e.g. `h2_fuel_cell` for `hydrogen_fuel_cell`); never reuse an id for a different energy source — register a new id instead
+- Add a type: `registry.registerEnergyType(id, name)` — energy type admin only. `id` must be 1–255 (`0` reverts with `InvalidEnergyType(0)`) and not currently registered (reverts with `EnergyTypeAlreadyRegistered(id)`; remove it first to rename). **Warning:** projects store only the numeric `energyType`, so removing an id and registering it again under a different meaning silently changes what every existing project of that id means. Only re-register an id to fix its spelling (e.g. `h2_fuel_cell` for `hydrogen_fuel_cell`); never reuse an id for a different energy source — register a new id instead. The name is not validated (any string, including empty); `getEnergyTypeName` returns `""` both for an empty name and for an unregistered id, so test registration with `isEnergyTypeRegistered`
 - Remove a type: `registry.removeEnergyType(id)` — energy type admin only. New projects can no longer use it; existing projects of that type keep it and keep attesting
 - Transfer the admin role: `registry.transferEnergyTypeAdmin(newAdmin)` (current admin; proposes, rejects `address(0)`), then `registry.acceptEnergyTypeAdmin()` from `newAdmin`. A new proposal overwrites the pending one; `getPendingEnergyTypeAdmin()` shows it
 
@@ -268,7 +268,7 @@ To correct a previously submitted attestation, submit a new EAS attestation with
 - The replacement must cover the **exact same time period** -- same `fromTimestamp` and same derived `toTimestamp`. The resolver compares only those two values, so `readingCount` and `readingIntervalMinutes` may change too as long as the derived `toTimestamp` is equal (e.g. 24 readings × 60 min → 1,440 readings × 1 min); readings, method and metadataURI can change freely.
 - The new attestation uses the **current** schema UID (the one whose resolver is the deployed resolver). The `refUID` attestation may come from any schema whose data has the same 7-field layout (e.g. an older resolver's schema, see [Type 2](#type-2--resolver-upgrade-new-validation-logic-or-schema-change)): the resolver only decodes its data, and the registry requires it to be the current attestation of exactly that period.
 - Any currently-authorized attester for the project can perform the replacement (not restricted to the original attester).
-- After the replacement is recorded, the old EAS attestation **can be revoked** by calling `EAS.revoke()` on it — the resolver allows this only for attestations that have already been replaced. The SDK's `overwriteAttestation()` handles this automatically (two transactions: replace, then revoke). On EAS explorer the old attestation will appear as revoked.
+- After the replacement is recorded, the old EAS attestation **can be revoked** by calling `EAS.revoke()` on it — the resolver allows this only for attestations that have already been replaced. The SDK's `overwriteAttestation()` handles this automatically (two transactions: replace, then revoke). On EAS explorer the old attestation will appear as revoked. EAS lets only the attestation's original attester revoke it (`AccessDenied()` otherwise): when a different authorized attester made the replacement, its revoke transaction reverts, the replacement stands, and the old attestation stays unrevoked on EAS (it is still superseded in the registry) until its original attester revokes it.
 - Use `getReplacementUID(uid)` to follow the replacement chain: it returns the new UID if the attestation was replaced, or `bytes32(0)` if it is still current.
 - The project must still be registered (a deregistered project cannot be corrected). Replacements stay allowed while the project's watcher is [suspended](#watcher-suspension), so a suspended watcher can correct its data.
 - EAS request fields, for new attestations and replacements alike: the resolver ignores `recipient` and `expirationTime` (EAS itself rejects an `expirationTime` in the past with `InvalidExpirationTime()`); `value` must be `0` (the resolver is not payable: EAS reverts with `NotPayable()`). The deployed schemas are registered with `revocable = true`; a request with `revocable: false` is accepted, but that attestation can then never be revoked on EAS (`Irrevocable()`), not even after it is replaced. `attestByDelegation` works: the attester checked against the whitelist is the delegated signer that EAS records as `attester`.
@@ -342,7 +342,7 @@ The contract is fully permissionless and multi-tenant. There is no central gatek
 
 **1. Watchers self-register**
 
-Any wallet can call `registerWatcher(string name) returns (uint64 watcherId)` and become a watcher owner. No approval needed, and names are not unique (identify watchers by id and owner, not by name). IDs are sequential from 1. The caller's wallet stays the watcher owner until a two-step ownership transfer completes.
+Any wallet can call `registerWatcher(string name) returns (uint64 watcherId)` and become a watcher owner. No approval needed, and names are not unique (identify watchers by id and owner, not by name). Watcher and project names are not validated: any string, including empty. IDs are sequential from 1. The caller's wallet stays the watcher owner until a two-step ownership transfer completes.
 
 Exact signatures, return types, selectors, event topics and error selectors of both contracts: [docs/ABI.md](docs/ABI.md); full ABIs: `abi/EnergyRegistry.json`, `abi/EnergyAttestationResolver.json` (generated by `npm run export-abi`; a test fails if they drift from the compiled contracts).
 
@@ -357,7 +357,7 @@ Deregistration is irreversible: there is no re-registration function and IDs are
 Watcher owners decide who can attest:
 
 - `addAttester(projectId, wallet)` — authorizes a wallet for a specific project only
-- `addAttesters(projectId, wallets[])` — batch version; adds multiple attesters in one transaction
+- `addAttesters(projectId, wallets[])` — batch version; adds multiple attesters in one transaction. No maximum size (only the block gas limit); an empty array reverts with `EmptyAttesterArray()`, and the whole batch reverts if any wallet is already authorized, including a wallet listed twice in the same batch (`AttesterAlreadyAuthorized`). `removeAttesters` likewise reverts as a whole on any wallet not authorized, including a repeat (`AttesterNotAuthorized`)
 - `removeAttester(projectId, wallet)` / `removeAttesters(projectId, wallets[])` — revoke per-project access
 - `addWatcherAttester(watcherId, wallet)` — authorizes a wallet across all projects under the watcher
 - `removeWatcherAttester(watcherId, wallet)` — revokes watcher-wide access
@@ -889,6 +889,11 @@ Errors are reverted by the contracts. Integrations and off-chain tooling should 
 | `ReplacementProjectMismatch()`                        | Replacement targets a different project                           |
 | `EnforcedPause()`                                     | Attestation or replacement while the resolver is paused (OpenZeppelin `Pausable`) |
 | `OwnableUnauthorizedAccount(account)`                 | `pause` / `unpause` / `transferOwnership` from another address     |
+| `ExpectedPause()`                                     | `unpause()` while not paused (OpenZeppelin `Pausable`)            |
+| `AccessDenied()`                                      | `attest` / `multiAttest` / `revoke` / `multiRevoke` called by anyone but EAS (EAS `SchemaResolver`) |
+| `NotPayable()`                                        | ETH sent to the resolver's `receive()`: it is not payable (`isPayable()` = false); EAS itself rejects a non-zero `value` with its own `NotPayable()` |
+| `InvalidLength()` / `InsufficientValue()`             | EAS `SchemaResolver` batch guards (attestation and value arrays of different length, values above `msg.value`); EAS always calls with matching arrays and zero value, so not expected |
+| `InvalidEAS()` / `OwnableInvalidOwner(owner)`         | Constructor only (zero EAS address; zero initial owner, impossible since it is the deployer) |
 
 
 ---
@@ -1096,7 +1101,7 @@ EAS schema             unchanged      new schema + UID     unchanged
 Resolver address       unchanged      new address          unchanged
 ```
 
-(*) The registry upgrade itself needs no reindex. The v2 subgraph, however, adds entities and fields, so it must be deployed as a new subgraph version that syncs from scratch from the network's start block (the data source address is unchanged). One request to the blockchain team deploys the adapted subgraph and reindexes it; there is nothing to migrate in place.
+(*) The registry upgrade itself needs no reindex. The v2 subgraph, however, adds entities and fields, so it must be deployed as a new subgraph version that syncs from scratch from the network's start block (the data source address is unchanged). One request to the blockchain team (whoever deploys and operates the subgraph, i.e. holds `GRAPH_DEPLOY_KEY` of the Studio account) deploys the adapted subgraph and reindexes it; there is nothing to migrate in place.
 
 (**) v2: `transferWatcherOwnership` / `transferEnergyTypeAdmin` now only propose, so integrations that hand over a watcher or the admin role must add `acceptWatcherOwnership` / `acceptEnergyTypeAdmin`. Attesting and every other call are unchanged.
 

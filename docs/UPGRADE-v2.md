@@ -208,7 +208,8 @@ End to end through the real EAS contracts (`EAS.attest` → resolver → registr
 | New attestation (subsequent) | 31 | 1,201,617 | 1,204,252 | +2,635 |
 | Replacement | 31 | 1,325,435 | 1,345,646 | +20,211 |
 
-The deltas are stable between runs, and `test/Gas.test.ts` bounds them. The 1 gas difference between the
+The deltas are stable between runs, and `test/Gas.test.ts` bounds them: a new attestation's delta must be above 0
+and below 2,700, a replacement's below 20,500. The 1 gas difference between the
 1-reading and the 31-reading replacement deltas comes from execution, not calldata (within a row, v1 and v2 submit
 byte-identical calldata), e.g. memory expansion rounding that depends on the readings length. Absolute numbers can shift with calldata or the environment (EAS version, hardfork, compiler
 settings); compare deltas, not absolutes.
@@ -220,10 +221,13 @@ Where the net deltas come from:
   `SLOAD`, 2,100, measured from the opcode trace), the registered-project guard (about 100: same slot as the
   project's other fields) and the uint192 bound plus the record write guards (about 150 for the three together:
   the UID-reuse check reads the slot that is written next, so the cold-access surcharge only moves from the
-  `SSTORE` to the `SLOAD`).
+  `SSTORE` to the `SLOAD`). Those items add up to about 2,350; the remaining ~285 of the measured 2,635 is not
+  attributed to a single item (the extra code's stack, jump and dispatch work).
 - **Replacement, about +20k.** The new UID's record goes to a fresh slot (22,100) and the old record is read
-  (2,100), while v1 only rewrote an existing period-map slot. The `newUid == oldUid` check adds 22 gas (a pure
-  comparison). About +1.2% on a real Polygon replacement (1,719,855 gas).
+  (2,100), plus the `newUid == oldUid` check (22 gas, a pure comparison): about 24,200. v2 no longer does v1's
+  rewrite of the existing `[project][from][to]` period-map slot (about 5,000: cold access plus a non-zero to
+  non-zero write), which brings it to about 19,200; the remaining ~1,000 of the measured 20,210 is not attributed
+  to a single item. About +1.2% on a real Polygon replacement (1,719,855 gas).
 
 ## 2. Storage layout
 
@@ -263,7 +267,10 @@ never from a document. All signatures, selectors and topics are in
 
 **Order across networks.** Amoy first (rehearsal of every step below), then Celo, then Polygon. Before moving to the
 next network, the previous one has passed step 6 and has recorded at least one regular attestation through EAS under
-v2. How long to wait between networks (the soak) is the owner's decision.
+v2. How long to wait between networks (the soak) is the owner's decision. On a network with little traffic
+(Amoy, possibly Celo) that attestation may not come by itself: any authorized attester of any project can make one,
+or the owner can register a dedicated watcher and project for it, which stays in the registry permanently (there is
+no deletion; deregistration keeps it; a 0 Wh attestation is valid and adds nothing to totals). Which to use is the owner's decision.
 
 **No resolver pause is needed.** The upgrade is one transaction; every attestation is executed entirely by v1 or
 entirely by v2, depending on its position relative to that transaction. The resolver calls the same functions with
@@ -289,8 +296,9 @@ configuration variables only for `--network amoy|celo|polygon`).
    "Events" tab, or `eth_getLogs` with `address` = proxy and `topics[0]` = `keccak256("ResolverAuthorized(address)")`
    = `0x2c3901e3fb770eb03de86a9d260bd78efb1582f427318c892172df56e3198119`, from the proxy's deployment block: the
    block of the proxy's first `Upgraded` log, which the `ERC1967Proxy` constructor emits, or the creation transaction
-   on the explorer; this repository does not record it). If the only addresses are deployed `EnergyAttestationResolver` contracts,
-   no such unit can exist and the check is done. Otherwise scan the proxy's `EnergyAttested` events (or the
+   on the explorer; this repository does not record it). If the only addresses are deployed `EnergyAttestationResolver` contracts
+   (the network's `resolver` in `deployment-addresses.json`, or an address whose explorer-verified source is this
+   repository's `EnergyAttestationResolver`), no such unit can exist and the check is done. Otherwise scan the proxy's `EnergyAttested` events (or the
    subgraph's `energyAttestations { id fromTimestamp toTimestamp }`, paginated; The Graph cannot compare two
    fields in a filter, so compare client-side) and list any with `toTimestamp <= fromTimestamp`. Such units cannot
    be replaced after the upgrade (see [Legacy units with an empty or inverted period](#legacy-inverted-periods)). What
@@ -317,7 +325,13 @@ configuration variables only for `--network amoy|celo|polygon`).
    at all (the script prints a `WARNING`). Pass the known attesters as `PROBE_ADDRESSES=0xA,0xB`, or set
    `PROBE_FROM_BLOCK=<proxy deployment block>` to derive the probes from every `AttesterAdded` /
    `WatcherAttesterAdded` event from that block up to the snapshot block (merged with `PROBE_ADDRESSES`; it scans
-   logs in `LOG_CHUNK` blocks). Keep the file with the upgrade record. Take it shortly
+   logs in `LOG_CHUNK` blocks). Keep the file with the [upgrade record](#upgrade-record). Its shape:
+   `meta` = `{chainId, blockNumber, proxy, implementation, resolvers[], probes[], takenAt, implementationCode}` and
+   `values` = `owner`, `pendingOwner`, `energyTypeAdmin`, `nextWatcherId`, `nextProjectId`, `resolver:<address>`
+   (bool), `watcher:<id>` = `{owner, registered, name, projects[], generated, consumed, attesters[]}`,
+   `project:<id>` = `{watcherId, registered, energyType, name, generated, consumed, lastTimestamp, metadataURI,
+   attesters[]}` and `energyType:<0..255>` = `{registered, name}`; integers are decimal strings and each
+   `attesters[i]` is the right of `meta.probes[i]`. Take it shortly
    before step 5; activity in between is expected and handled in step 6.
 
    Every read is pinned to that block and runs `CONCURRENCY` calls in parallel (default 8). A full node keeps the
@@ -507,7 +521,7 @@ only asks solc for the extra `storageLayout` output; `npm run copy-abi` strips t
 
 - **Subgraph**: new events `WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`,
   `EnergyTypeAdminTransferStarted` are handled; `WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred` now fire
-  on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team); only the current pending owner/admin is indexed, not proposal history. Its handlers also index v1 history correctly (v1 events keep their signatures; `subgraph/tests/` replays real Polygon events recorded under v1), so deploy and sync it **before** the on-chain upgrade of each network: it then follows the upgrade without a gap. A v1 subgraph left running after the upgrade ignores the new events (suspensions, proposals). Deploying needs `GRAPH_DEPLOY_KEY` of the Studio account that owns the three subgraphs (README, "Subgraph development"). Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
+  on accept. For legacy v1 units `EnergyReplaced.oldEnergyWh` is the caller-supplied value, not checked by the contract; v2 units carry the stored value. The new subgraph version adds entities and fields, so it is deployed as a new version and reindexed from the start block (one request to the blockchain team: whoever deploys and operates the subgraph, i.e. holds `GRAPH_DEPLOY_KEY`); only the current pending owner/admin is indexed, not proposal history. Its handlers also index v1 history correctly (v1 events keep their signatures; `subgraph/tests/` replays real Polygon events recorded under v1), so deploy and sync it **before** the on-chain upgrade of each network: it then follows the upgrade without a gap. A v1 subgraph left running after the upgrade ignores the new events (suspensions, proposals). Deploying needs `GRAPH_DEPLOY_KEY` of the Studio account that owns the three subgraphs (README, "Subgraph development"). Suspended watchers are excluded from `Protocol` and `EnergyType` totals (see the README section
   "Suspension and global totals"). The version label stays 0.0.6 (never deployed) and ships with the v2 handlers.
 - **SDK**: the one-step transfer calls now only propose; add the accept calls, the new views, events and errors, and
   drop `EnergyRevoked`. During the rollout one network can run v2 while another still runs v1; neither contract
