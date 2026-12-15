@@ -708,7 +708,7 @@ Deployed as a **UUPS upgradeable proxy** (EIP-1967): the proxy address never cha
 
 The EAS hook contract. EAS calls it on every `attest`/`revoke`. It validates the data (project registered, attester authorized, data well-formed) and delegates all state reads/writes to the registry.
 
-The resolver holds **no attestation data**: only the immutable registry address, its owner (`Ownable2Step`) and the paused flag. It can be replaced without migrating any data. Multiple versions can run simultaneously during a migration window.
+The resolver holds **no attestation data**: only the immutable EAS and registry addresses, its owner (`Ownable2Step`) and the paused flag. It can be replaced without migrating any data. Multiple versions can run simultaneously during a migration window.
 
 **Ownership:** contract owner. Only the owner can pause/unpause.
 
@@ -738,7 +738,7 @@ All state is publicly readable from `EnergyRegistry`. For historical queries, ti
 | `getWatcherProjects(watcherId)`    | `uint64[]`       | Project IDs currently assigned to the watcher (including deregistered; transferred-away projects removed; order per [this rule](#watcher-projects-order), treat as a set) |
 | `getProjectMetadataURI(projectId)` | `string`         | Off-chain metadata URI; `""` if not set                                                  |
 
-**Unknown ids.** No registry view reverts for an unknown or unregistered id or UID: each returns its default. (`recordRevocation` is declared `view` but is a write entry point that always reverts with `DirectRevocationBlocked`.) `getWatcher` / `getProject` return a zero struct (`registered = false`, zero owner or watcher, empty name), `isWatcherSuspended` `false`, `getPendingWatcherOwner` `0x0`, `getProjectContext` `(false, 0, 0)`, `getWatcherProjects` an empty array, totals and `getProjectLastTimestamp` `0`, `getAttestedPeriodUID` / `getAttestedPeriodStartUID` / `getReplacementUID` `0x0`, `getAttestationRecord` `(0, 0)`, and `getProjectType` `1` (consumer, because the stored energy type defaults to 0; not a zero default). Check `isWatcherRegistered` / `isProjectRegistered` to tell "unknown" from a real default. So a probe such as `isWatcherSuspended(id)` answers on any v2 registry, even one without that watcher.
+**Unknown ids.** No registry view reverts for an unknown or unregistered id or UID: each returns its default. (`recordRevocation` is declared `view` but always reverts: `UnauthorizedResolver(caller)` for a caller that is not an authorized resolver, `DirectRevocationBlocked` otherwise. `proxiableUUID()` reverts when called through the proxy, by UUPS design; call it on the implementation.) `getWatcher` / `getProject` return a zero struct (`registered = false`, zero owner or watcher, empty name), `isWatcherSuspended` `false`, `getPendingWatcherOwner` `0x0`, `getProjectContext` `(false, 0, 0)`, `getWatcherProjects` an empty array, totals and `getProjectLastTimestamp` `0`, `getAttestedPeriodUID` / `getAttestedPeriodStartUID` / `getReplacementUID` `0x0`, `getAttestationRecord` `(0, 0)`, and `getProjectType` `1` (consumer, because the stored energy type defaults to 0; not a zero default). Check `isWatcherRegistered` / `isProjectRegistered` to tell "unknown" from a real default. So a probe such as `isWatcherSuspended(id)` answers on any v2 registry, even one without that watcher.
 
 
 ### Attester checks
@@ -1084,7 +1084,7 @@ address private _pendingEnergyTypeAdmin;                          // slot 25
 uint256[46] private __gap;                                        // slots 26–71
 ```
 
-Rule: **consumed slots + remaining gap must always equal 50.** `test/RegistryUpgrade.test.ts` diffs the solc storage layout against the v1 baseline (`contracts/test/EnergyRegistryV1.sol`, a test-only copy of the v1 source at `e7f77d0`; step 1 of the upgrade checks that the deployed implementation runs that code) and runs OpenZeppelin's `validateUpgrade`.
+Rule: **consumed slots + remaining gap must always equal 50.** `test/RegistryUpgrade.test.ts` diffs the solc storage layout against the v1 baseline (`contracts/test/EnergyRegistryV1.sol`, a test-only copy of the v1 source at `e7f77d0`; step 1 of the upgrade reports whether the deployed implementation runs that code) and runs OpenZeppelin's `validateUpgrade`.
 
 **When to use:** adding new on-chain aggregation fields, changing registry data structures, fixing a state-management bug in `recordAttestation`/`recordReplacement`. Do not use for attestation validation changes — that is a resolver upgrade.
 

@@ -34,7 +34,7 @@ the schema UID is then identical too (`0xb9c1…f7e0`). Sepolia is not a target 
 ### Core Components
 
 1. **EAS Schema** -- Registered on EAS SchemaRegistry, defines the energy attestation data structure
-2. **EnergyAttestationResolver** -- Custom resolver attached to the schema (immutable once deployed): attester whitelisting checks and data validation; it delegates all attestation state to the registry and holds only the immutable registry address, its owner, pending owner and paused flag
+2. **EnergyAttestationResolver** -- Custom resolver attached to the schema (immutable once deployed): attester whitelisting checks and data validation; it delegates all attestation state to the registry and holds only the immutable EAS and registry addresses, its owner, pending owner and paused flag
 3. **EnergyRegistry** -- UUPS-upgradeable state contract (proxy address is permanent): watchers, projects, attesters, per-UID records, accumulators, all events. The source tree's implementation is v2; the deployed proxies run v1 until the upgrade (see `docs/UPGRADE-v2.md`)
 4. **Deployment & interaction scripts** -- Hardhat scripts for deploying, registering schemas, and submitting attestations
 
@@ -58,7 +58,7 @@ Batch reporting is supported via EAS's `multiAttest()` for submitting multiple p
 - **Project check**: Read the project from the registry (`isProjectRegistered`, `getProjectWatcherId`); projects, watchers and metadata live in the registry. The deployed resolver predates v2 and does not call `getProjectContext` (a v2 view for future resolvers)
 - **Data validation**: Reject invalid attestations (empty method, zero reading count/interval, length mismatch, unregistered projects); zero energy is valid
 - **Pause**: The resolver owner can `pause()` new attestations and replacements (`EnforcedPause()`); revocations are not paused
-- **State**: No attestation state in the resolver (only the immutable registry address, its owner, pending owner and paused flag). The registry tracks totals per project and per watcher (no protocol-wide total on-chain)
+- **State**: No attestation state in the resolver (only the immutable EAS and registry addresses, its owner, pending owner and paused flag). The registry tracks totals per project and per watcher (no protocol-wide total on-chain)
 - **Corrections**: Via replacement (new attestation with `refUID`); direct revocation is blocked unless the attestation was already replaced
 
 ### Key EAS Patterns to Follow
@@ -126,7 +126,7 @@ hardhat.config.ts
 - Inherit and reuse EAS functionality -- don't reinvent what EAS provides
 - Use Wh (watt-hours) as uint256 instead of kWh floats for on-chain precision
 - Attestations are immutable -- corrections are done by replacement (`refUID`). A current attestation cannot be revoked directly (`DirectRevocationBlocked`); only one that was already replaced can be revoked
-- Keep the resolver focused: attester access control and data validation. All attestation state (watchers, projects, attesters, records, totals) lives in the registry; the resolver itself holds only the immutable registry address, its owner, pending owner and paused flag. Everything else stays in EAS
+- Keep the resolver focused: attester access control and data validation. All attestation state (watchers, projects, attesters, records, totals) lives in the registry; the resolver itself holds only the immutable EAS and registry addresses, its owner, pending owner and paused flag. Everything else stays in EAS
 - The registry owner is fully trusted: through an upgrade it can change any storage (watchers, owners, attesters, totals; the only event is `Upgraded`), and through a directly authorized resolver (`authorizeResolver` + direct `recordAttestation`/`recordReplacement` calls) it can change any project's totals and current attestations; `deauthorizeResolver` halts all attestations. Watchers are isolated from each other, not from the owner. Never document otherwise
 - Two more privileged roles, also trusted: the energy type admin (registers/removes energy type ids, which relabels every project of that id) and the resolver owner (pauses all attestations and replacements). On Polygon and Celo the registry owner and the energy type admin are the EOA `0x8713fDa9330B0326ee209e680Bd1feF8DA8519f9` (the deployer); the resolver owner was that same deployer at deployment (`Ownable(msg.sender)`); Amoy is not verified. No timelock is deployed. Always confirm with `registry.owner()`, `registry.getEnergyTypeAdmin()`, `resolver.owner()` (README "Trust model")
 - `transferProject` needs only the source watcher owner: the target watcher does not consent (v1 behaviour, kept)
