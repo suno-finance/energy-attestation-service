@@ -125,13 +125,16 @@ v1's one-step `transferProject(projectId, toWatcherId)` (source watcher owner on
 | Step | Caller | Function | Event |
 | --- | --- | --- | --- |
 | Propose | owner of the project's current (source) watcher | `proposeProjectTransfer(projectId, toWatcherId)` | `ProjectTransferProposed(projectId, fromWatcherId, toWatcherId, proposer)` |
-| Accept | owner of the target watcher | `acceptProjectTransfer(projectId)` | `ProjectTransferred(projectId, fromWatcherId, toWatcherId)` (the v1 event) |
+| Accept | owner of the target watcher | `acceptProjectTransfer(projectId, expectedToWatcherId)` | `ProjectTransferred(projectId, fromWatcherId, toWatcherId)` (the v1 event) |
 | Cancel | owner of the current source watcher | `cancelProjectTransfer(projectId)` | `ProjectTransferCancelled(projectId, fromWatcherId, toWatcherId)` |
 
 View `getPendingProjectTransfer(projectId) → (toWatcherId, fromWatcherId, proposer)`, `(0, 0, 0x0)` if none. A new
-proposal overwrites the pending one. Everything v1's `transferProject` checked is still checked, on propose **and**
-on accept: registered project (`ProjectNotRegistered`), registered target (`WatcherNotRegistered`), no suspended
-source or target (`WatcherIsSuspended`). Accept moves the totals and the project lists exactly as v1 did (swap-and-pop
+proposal overwrites the pending one, so the accepter names the target it reviewed: `ProposalTargetMismatch(projectId,
+expectedToWatcherId, pendingToWatcherId)` otherwise. The checks of v1's `transferProject` (registered project,
+registered target) and the suspension check that the earlier v2 `transferProject` added (no suspended source or
+target, `WatcherIsSuspended`; v1 had no suspension) apply on propose **and** on accept. The proposal does not fix the
+per-project attester list: the source owner can add attesters until the accept, and they travel with the project, so
+the target owner reviews them after accepting. Accept moves the totals and the project lists exactly as v1 did (swap-and-pop
 from the source, push onto the target) and clears the proposal; per-UID records, attested periods, the chain tip and
 per-project attesters belong to the project and are unaffected. New errors: `NoPendingProjectTransfer(projectId)`
 (accept or cancel without a proposal) and `StaleProjectTransfer(projectId)`: a proposal is bound to its source
