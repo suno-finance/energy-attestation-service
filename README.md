@@ -236,7 +236,7 @@ Attestations for each project form a **gapless, sequential chain**: the `toTimes
 - The **first attestation** for a project can start at any timestamp and establishes the chain's starting point.
 - Every subsequent attestation must start exactly where the previous one ended.
 - Call `getProjectLastTimestamp(projectId)` to determine where the next attestation must begin. Returns `0` if the project has no attestations yet.
-- Neither contract compares timestamps with the block time: the first `fromTimestamp` may be any `uint64`, including `0` or a time in the future. `0` never collides with the "no attestations" value of `getProjectLastTimestamp`, because that view returns the last `toTimestamp`, which is always greater than its `fromTimestamp`.
+- Neither contract compares timestamps with the block time: the first `fromTimestamp` may be any `uint64`, including `0` or a time in the future. `0` never collides with the "no attestations" value of `getProjectLastTimestamp` for units written by registry v2 or through the deployed resolver: that view returns the last `toTimestamp`, and both reject `toTimestamp <= fromTimestamp`. Registry v1 itself did not check it, so only a v1 unit written by a directly authorized resolver could end at `0` (see [legacy units with an empty or inverted period](docs/UPGRADE-v2.md#legacy-inverted-periods)); then the chain tip would read as "no attestations".
 
 **Disclaimer:** The first attestation should represent the oldest available data for the project. There is no mechanism to retroactively fill gaps before the first attestation's `fromTimestamp`.
 
@@ -397,6 +397,8 @@ Watcher owners hand off control in two steps: `transferWatcherOwnership(watcherI
 The current watcher owner can move a registered project to another registered watcher via `transferProject(uint64 projectId, uint64 toWatcherId)`. All accumulated energy totals are migrated to the new watcher automatically. Per-project attesters stay with the project; watcher-wide attesters of the old watcher do not carry over (the new watcher's watcher-wide attesters apply). The chain tip (`getProjectLastTimestamp`) and the attestation history belong to the project and move with it. Neither watcher may be suspended. **The target watcher does not consent** (see [tenant isolation](#multi-tenant-architecture), point 4). Useful when an external monitoring service takes over or a project is sold to another organization.
 
 Errors, in the order they are checked: `ProjectNotRegistered(projectId)` (unknown or deregistered), `UnauthorizedWatcherOwner(caller, fromWatcherId)`, `WatcherNotRegistered(toWatcherId)`, `WatcherIsSuspended(fromWatcherId)`, `WatcherIsSuspended(toWatcherId)`. A transfer to the same watcher is valid: totals are unchanged and the project moves to the end of `getWatcherProjects`. The call scans the source watcher's project list (`getWatcherProjects`, unbounded; deregistered projects stay in it), so its gas grows linearly with that list.
+
+<a id="watcher-projects-order"></a>**Order of `getWatcherProjects`.** Registration and an incoming transfer append the project at the end. An outgoing transfer removes it by swap-and-pop: the last element takes the removed project's position. Nothing else changes the list (deregistration keeps the project in it). Treat the list as a set: its order is deterministic but changes with transfers, so do not rely on it beyond this rule.
 
 <a id="watcher-suspension"></a>**9. Watcher suspension**
 
@@ -733,7 +735,7 @@ All state is publicly readable from `EnergyRegistry`. For historical queries, ti
 | `getProjectContext(projectId)`     | `(bool, uint64, uint8)` | `(registered, watcherId, energyType)` in one call                                 |
 | `getProjectWatcherId(projectId)`   | `uint64`         | Which watcher owns this project                                                          |
 | `getNextProjectId()`               | `uint64`         | Iterate `1..nextProjectId-1` to enumerate all projects                                   |
-| `getWatcherProjects(watcherId)`    | `uint64[]`       | Project IDs currently assigned to the watcher (including deregistered; transferred-away projects removed, order not guaranteed) |
+| `getWatcherProjects(watcherId)`    | `uint64[]`       | Project IDs currently assigned to the watcher (including deregistered; transferred-away projects removed; order per [this rule](#watcher-projects-order), treat as a set) |
 | `getProjectMetadataURI(projectId)` | `string`         | Off-chain metadata URI; `""` if not set                                                  |
 
 

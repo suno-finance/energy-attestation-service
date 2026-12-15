@@ -55,7 +55,7 @@ Batch reporting is supported via EAS's `multiAttest()` for submitting multiple p
 ### Resolver Contract Responsibilities
 
 - **Access control**: Check the attester against the registry's whitelists (`isProjectAttester` / `isWatcherAttester`); the resolver keeps no list itself
-- **Project check**: Read the project from the registry (`getProjectContext`); projects, watchers and metadata live in the registry
+- **Project check**: Read the project from the registry (`isProjectRegistered`, `getProjectWatcherId`); projects, watchers and metadata live in the registry. The deployed resolver predates v2 and does not call `getProjectContext` (a v2 view for future resolvers)
 - **Data validation**: Reject invalid attestations (empty method, zero reading count/interval, length mismatch, unregistered projects); zero energy is valid
 - **Pause**: The resolver owner can `pause()` new attestations and replacements (`EnforcedPause()`); revocations are not paused
 - **State**: None in the resolver. The registry tracks totals per project and per watcher (no protocol-wide total on-chain)

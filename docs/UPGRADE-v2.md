@@ -374,7 +374,8 @@ configuration variables only for `--network amoy|celo|polygon`).
    the snapshot block up to it (`LOG_CHUNK` blocks per `eth_getLogs`, default 2000, integer ≥ 1), sorted by
    `(blockNumber, logIndex)`. It **replays** those events onto the snapshot values into an expected state (e.g.
    `EnergyAttested` adds `energyWh` to the project's and its watcher's total and sets the chain tip;
-   `ProjectTransferred` moves the totals, swap-and-pops the source list and pushes onto the target list) and checks
+   `ProjectTransferred` moves the totals, swap-and-pops the source list and pushes onto the target list, the
+   contract's rule in README [order of `getWatcherProjects`](../README.md#watcher-projects-order)) and checks
    **each event against the expected state it applies to**: the event's previous / from / current fields and the
    contract's precondition. Checked: the previous registry owner, energy type admin and watcher owner, and after
    the upgrade the expected pending one on accept; suspension state (suspend needs an active watcher, unsuspend a
