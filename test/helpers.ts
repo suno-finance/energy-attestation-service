@@ -1,7 +1,7 @@
 // Shared fixtures for the registry v2 / upgrade / gas suites.
 // Deploys the real EAS contracts (SchemaRegistry + EAS), an ERC1967 proxy with the chosen
 // EnergyRegistry implementation and the current EnergyAttestationResolver.
-import { AbiCoder, ZeroAddress, ZeroHash, type ContractTransactionReceipt } from "ethers";
+import { AbiCoder, Contract, ZeroAddress, ZeroHash, type ContractTransactionReceipt } from "ethers";
 import type { NetworkConnection } from "hardhat/types/network.js";
 import type { EAS, EnergyAttestationResolver, EnergyRegistry, SchemaRegistry } from "../typechain-types/index.js";
 import type { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/types.js";
@@ -78,6 +78,24 @@ export async function upgradeToV2(connection: NetworkConnection, stack: Stack): 
   const implAddress = await impl.getAddress();
   await (await stack.registry.connect(stack.owner).upgradeToAndCall(implAddress, "0x")).wait();
   return implAddress;
+}
+
+/** v1 only: the one-step transferProject (removed in v2), called on a proxy that still runs v1. */
+export async function v1TransferProject(stack: Stack, signer: HardhatEthersSigner, projectId: number, toWatcherId: number): Promise<void> {
+  const v1 = new Contract(stack.proxyAddress, ["function transferProject(uint64 projectId, uint64 toWatcherId)"], signer);
+  await (await v1.getFunction("transferProject")(projectId, toWatcherId)).wait();
+}
+
+/** v2: propose (source watcher owner) + accept (target watcher owner). */
+export async function transferProjectV2(
+  stack: Stack,
+  sourceOwner: HardhatEthersSigner,
+  targetOwner: HardhatEthersSigner,
+  projectId: number,
+  toWatcherId: number
+): Promise<void> {
+  await stack.registry.connect(sourceOwner).proposeProjectTransfer(projectId, toWatcherId);
+  await stack.registry.connect(targetOwner).acceptProjectTransfer(projectId);
 }
 
 export interface AttestResult {

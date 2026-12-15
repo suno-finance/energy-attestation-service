@@ -10,7 +10,7 @@ import { ZeroAddress, ZeroHash, id as keccakId } from "ethers";
 import hre from "hardhat";
 import type { NetworkConnection } from "hardhat/types/network.js";
 import { upgrades } from "@openzeppelin/hardhat-upgrades";
-import { attest, attestRequest, deployStack, upgradeToV2, type Stack } from "./helpers.js";
+import { attest, attestRequest, deployStack, upgradeToV2, v1TransferProject, type Stack } from "./helpers.js";
 import { getStorageLayout, mappingSlot, normalizeTypeLabel, slotOf } from "./storageLayout.js";
 import { uidRuleViolations } from "./uidRule.js";
 
@@ -75,7 +75,7 @@ async function populateV1(connection: NetworkConnection): Promise<Legacy> {
   const { uid: uidD } = await attest(stack, attester, 2, 5000, [50n]);
   await registry.connect(watcherOwner).addAttester(3, attester.address);
   const { uid: uidE } = await attest(stack, attester, 3, 9000, [70n]);
-  await registry.connect(watcherOwner).transferProject(3, 2);
+  await v1TransferProject(stack, watcherOwner, 3, 2); // v1 one-step transfer
   await registry.connect(secondOwner).deregisterProject(4);
 
   // Direct registry write from an authorized EOA (lets later tests control oldEnergyWh exactly)
@@ -185,6 +185,7 @@ describe("Registry upgrade v1 -> v2", function () {
         "_suspendedWatchers",
         "_pendingWatcherOwners",
         "_pendingEnergyTypeAdmin",
+        "_pendingProjectTransfers",
       ]);
       // Appended variables occupy exactly the first slots of the old gap, one slot each.
       appended.forEach((e, i) => {
@@ -192,15 +193,15 @@ describe("Registry upgrade v1 -> v2", function () {
         expect(e.offset).to.equal(0);
         rows.push(`  slot ${e.slot.padStart(2)}  ${e.label.padEnd(28)} NEW (was __gap[${i}])`);
       });
-      // __gap ends at the same slot: v1 [22, 71] -> v2 [26, 71].
+      // __gap ends at the same slot: v1 [22, 71] -> v2 [27, 71].
       const end = (e: { slot: string; type: string }, l: typeof v1) => BigInt(e.slot) + BigInt(l.types[e.type].numberOfBytes) / 32n - 1n;
       expect(end(v2Gap, v2)).to.equal(end(v1Gap, v1));
       expect(v1.types[v1Gap.type].label).to.equal("uint256[50]");
-      expect(v2.types[v2Gap.type].label).to.equal("uint256[46]");
+      expect(v2.types[v2Gap.type].label).to.equal("uint256[45]");
       // The AttestationRecord value packs into a single slot.
       const rec = Object.values(v2.types).find((t) => t.label === "struct EnergyRegistry.AttestationRecord")!;
       expect(rec.numberOfBytes).to.equal("32");
-      rows.push(`  __gap  v1 slots ${v1Gap.slot}-${end(v1Gap, v1)} (50) -> v2 slots ${v2Gap.slot}-${end(v2Gap, v2)} (46)`);
+      rows.push(`  __gap  v1 slots ${v1Gap.slot}-${end(v1Gap, v1)} (50) -> v2 slots ${v2Gap.slot}-${end(v2Gap, v2)} (45)`);
       console.log("      storage layout diff v1 -> v2\n" + rows.join("\n"));
     });
   });

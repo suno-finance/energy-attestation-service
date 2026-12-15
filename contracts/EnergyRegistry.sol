@@ -21,8 +21,8 @@ import { IEnergyRegistry } from "./IEnergyRegistry.sol";
 ///      - Accumulators exist per project and per watcher only. There is NO protocol-wide
 ///        accumulator on-chain; protocol-wide figures are computed by indexers.
 ///      Version 2 (registry upgrade) adds: a packed per-attestation record (toTimestamp, energyWh),
-///      a registered-project guard on the write path, two-step watcher ownership and energy type
-///      admin transfers, energy type hygiene and owner-controlled watcher suspension.
+///      a registered-project guard on the write path, two-step watcher ownership, energy type admin
+///      and project transfers, energy type hygiene and owner-controlled watcher suspension.
 ///      Storage layout of version 1 is preserved; all new variables are appended before __gap.
 contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Ownable2Step {
     // ──────────────────────────────────────────────
@@ -42,7 +42,9 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     ///         energyType = 1–255 means the project is a generator of that specific energy type.
     struct Project {
         uint64 watcherId;   // ID of the watcher that owns this project
-        bool registered;    // False after deregisterProject(); prevents new attestations and replacements
+        bool registered;    // False after deregisterProject() (irreversible). Then recordAttestation and
+                            // recordReplacement revert ProjectNotRegistered (the resolver checks it first),
+                            // and so do the project's management calls; history and totals are kept
         uint8 energyType;   // 0 = consumer; 1–255 = generator (matches energy type registry ID)
         string name;        // Human-readable label (e.g. "Solar Farm Alpha")
     }
@@ -71,8 +73,9 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     uint64 private _nextProjectId;
 
     // On-chain project list per watcher (callers filter deregistered via isProjectRegistered).
-    // Appended on registerProject/transferProject; transferProject removes the project from the
-    // source watcher's list (swap-and-pop, order not preserved).
+    // Appended on registerProject and on a completed project transfer (acceptProjectTransfer; v1:
+    // transferProject), which also removes the project from the source watcher's list
+    // (swap-and-pop, order not preserved).
     mapping(uint64 => uint64[]) private _watcherProjects;
 
     // Per-project attester whitelist
@@ -135,9 +138,13 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     // Pending energy type admin proposed via transferEnergyTypeAdmin (two-step). address(0) = none.
     address private _pendingEnergyTypeAdmin;
 
-    /// @dev Storage gap for future upgrades. Version 1 had 50 slots; version 2 appended 4 slot-sized
-    ///      variables above, so 46 remain. Consumed slots + remaining gap must always equal 50.
-    uint256[46] private __gap;
+    // Pending project transfer proposed via proposeProjectTransfer (two-step): projectId => target
+    // watcherId. 0 = none (watcher IDs start at 1).
+    mapping(uint64 => uint64) private _pendingProjectTransfers;
+
+    /// @dev Storage gap for future upgrades. Version 1 had 50 slots; version 2 appended 5 slot-sized
+    ///      variables above, so 45 remain. Consumed slots + remaining gap must always equal 50.
+    uint256[45] private __gap;
 
     // ──────────────────────────────────────────────
     //  Events
@@ -162,7 +169,13 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     event AttesterRemoved(uint64 indexed projectId, address indexed attester);
     event ProjectRegistered(uint64 indexed projectId, uint64 indexed watcherId, string name, uint8 energyType);
     event ProjectDeregistered(uint64 indexed projectId);
+    /// @notice Emitted when a project transfer completes (acceptProjectTransfer; v1: transferProject).
     event ProjectTransferred(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId);
+    /// @notice Emitted when the source watcher owner proposes a project transfer (proposeProjectTransfer).
+    ///         The project does not move until the target watcher owner calls acceptProjectTransfer.
+    event ProjectTransferProposed(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId);
+    /// @notice Emitted when the source watcher owner withdraws a pending project transfer (cancelProjectTransfer).
+    event ProjectTransferCancelled(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId);
     /// @notice Emitted for every new (non-replacement) attestation recorded.
     ///         energyWh = sum(readings) in Wh; [fromTimestamp, toTimestamp) in Unix seconds (UTC);
     ///         energyType is the project's stored type (0 = consumer).
@@ -241,6 +254,7 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     error ZeroAttestationUid();
     error AttestationRecordExists(bytes32 uid);
     error ReplacementUidEqualsOld(bytes32 uid);
+    error NoPendingProjectTransfer(uint64 projectId);
 
     // ──────────────────────────────────────────────
     //  Modifiers
@@ -501,7 +515,8 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     ///         While suspended:
     ///         - recordAttestation for any of the watcher's projects reverts (WatcherIsSuspended);
     ///         - registerProject under the watcher reverts;
-    ///         - transferProject from or to the watcher reverts (prevents moving its totals elsewhere);
+    ///         - proposeProjectTransfer and acceptProjectTransfer from or to the watcher revert (prevents
+    ///           moving its totals elsewhere); cancelProjectTransfer stays allowed;
     ///         - recordReplacement is still ALLOWED, so the watcher can correct its data;
     ///         - attester management, metadata, deregistration and ownership proposals stay allowed.
     /// @param watcherId The watcher to suspend (must be registered and not already suspended).
@@ -549,7 +564,9 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
 
     /// @notice Deregister a project. Only the owner of the project's watcher can call this.
     ///         Irreversible: the project can no longer receive attestations or replacements, and
-    ///         cannot be transferred or re-registered. Its history and totals are kept.
+    ///         cannot be transferred or re-registered. Its history and totals are kept. A pending
+    ///         transfer proposal stays readable (getPendingProjectTransfer) but can no longer be
+    ///         accepted; the source watcher owner can cancel it.
     function deregisterProject(uint64 projectId) external {
         if (!_projects[projectId].registered) revert ProjectNotRegistered(projectId);
         _requireWatcherOwner(_projects[projectId].watcherId);
@@ -557,19 +574,58 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         emit ProjectDeregistered(projectId);
     }
 
-    /// @notice Transfer a project to a different watcher.
-    ///         Can only be called by the current watcher owner. Neither the source nor the
-    ///         destination watcher may be suspended.
-    ///         Migrates accumulated energy totals from old watcher to new watcher.
-    ///         Removes the project from the old watcher's project list and adds it to the new watcher's.
-    ///         Per-project attesters stay with the project; watcher-wide attesters do not carry over.
-    function transferProject(uint64 projectId, uint64 toWatcherId) external {
+    /// @notice Step 1 of 2: propose moving a project to another watcher. Only the owner of the project's
+    ///         current (source) watcher can call this. The project does not move until the owner of the
+    ///         target watcher calls acceptProjectTransfer(). Calling again overwrites the pending proposal.
+    ///         The target may be the source watcher itself (as in v1, the accept then only moves the
+    ///         project to the end of getWatcherProjects).
+    /// @dev Reverts, in this order: ProjectNotRegistered (unknown or deregistered project);
+    ///      UnauthorizedWatcherOwner(caller, fromWatcherId); WatcherNotRegistered(toWatcherId);
+    ///      WatcherIsSuspended(fromWatcherId); WatcherIsSuspended(toWatcherId). Emits ProjectTransferProposed.
+    function proposeProjectTransfer(uint64 projectId, uint64 toWatcherId) external {
         if (!_projects[projectId].registered) revert ProjectNotRegistered(projectId);
         uint64 fromWatcherId = _projects[projectId].watcherId;
         _requireWatcherOwner(fromWatcherId);
         if (!_watchers[toWatcherId].registered) revert WatcherNotRegistered(toWatcherId);
         _requireNotSuspended(fromWatcherId);
         _requireNotSuspended(toWatcherId);
+        _pendingProjectTransfers[projectId] = toWatcherId;
+        emit ProjectTransferProposed(projectId, fromWatcherId, toWatcherId);
+    }
+
+    /// @notice Withdraw a pending project transfer. Only the owner of the project's current (source)
+    ///         watcher can call this (the proposer role, held by whoever owns the source watcher now).
+    ///         Allowed while either watcher is suspended and on a deregistered project.
+    /// @dev Reverts with NoPendingProjectTransfer if nothing is pending (also for unknown projects), then
+    ///      UnauthorizedWatcherOwner(caller, fromWatcherId). Emits ProjectTransferCancelled.
+    function cancelProjectTransfer(uint64 projectId) external {
+        uint64 toWatcherId = _pendingProjectTransfers[projectId];
+        if (toWatcherId == 0) revert NoPendingProjectTransfer(projectId);
+        uint64 fromWatcherId = _projects[projectId].watcherId;
+        _requireWatcherOwner(fromWatcherId);
+        delete _pendingProjectTransfers[projectId];
+        emit ProjectTransferCancelled(projectId, fromWatcherId, toWatcherId);
+    }
+
+    /// @notice Step 2 of 2: the owner of the proposed target watcher accepts the project.
+    ///         Neither the source nor the target watcher may be suspended at this point.
+    ///         Migrates the project's accumulated energy totals from the source watcher to the target.
+    ///         Removes the project from the source watcher's project list and appends it to the target's.
+    ///         Per-project attesters stay with the project; watcher-wide attesters do not carry over.
+    ///         Per-UID records and attested periods are keyed by project, so they are unaffected.
+    /// @dev Reverts, in this order: ProjectNotRegistered; NoPendingProjectTransfer;
+    ///      UnauthorizedWatcherOwner(caller, toWatcherId); WatcherIsSuspended(fromWatcherId);
+    ///      WatcherIsSuspended(toWatcherId). Clears the proposal and emits ProjectTransferred.
+    ///      Scans the source watcher's project list (unbounded), so gas grows linearly with it.
+    function acceptProjectTransfer(uint64 projectId) external {
+        if (!_projects[projectId].registered) revert ProjectNotRegistered(projectId);
+        uint64 toWatcherId = _pendingProjectTransfers[projectId];
+        if (toWatcherId == 0) revert NoPendingProjectTransfer(projectId);
+        _requireWatcherOwner(toWatcherId);
+        uint64 fromWatcherId = _projects[projectId].watcherId;
+        _requireNotSuspended(fromWatcherId);
+        _requireNotSuspended(toWatcherId);
+        delete _pendingProjectTransfers[projectId];
 
         // Migrate accumulated energy to the new watcher
         uint256 generated = _totalGeneratedWh[projectId];
@@ -881,6 +937,12 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         return _pendingWatcherOwners[watcherId];
     }
 
+    /// @notice Returns the target watcher of the pending transfer proposed by proposeProjectTransfer,
+    ///         or 0 if none.
+    function getPendingProjectTransfer(uint64 projectId) external view returns (uint64) {
+        return _pendingProjectTransfers[projectId];
+    }
+
     /// @notice Returns true if the contract owner has suspended the watcher (see suspendWatcher).
     function isWatcherSuspended(uint64 watcherId) external view returns (bool) {
         return _suspendedWatchers[watcherId];
@@ -928,7 +990,7 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     }
 
     /// @notice Returns the project IDs currently assigned to a watcher (including deregistered ones;
-    ///         projects transferred away are removed, projects transferred in are appended).
+    ///         projects transferred away are removed, projects transferred in are appended on accept).
     ///         Filter results with isProjectRegistered() to get only active projects.
     ///         Works correctly across resolver upgrades since project registration is a direct
     ///         registry call unaffected by which resolver version is active.

@@ -25,11 +25,13 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | --- | --- | --- | --- |
 | `acceptEnergyTypeAdmin()` | `0xd7742e0c` | nonpayable | `—` |
 | `acceptOwnership()` | `0x79ba5097` | nonpayable | `—` |
+| `acceptProjectTransfer(uint64 projectId)` | `0x0b1f70e8` | nonpayable | `—` |
 | `acceptWatcherOwnership(uint64 watcherId)` | `0x70183419` | nonpayable | `—` |
 | `addAttester(uint64 projectId, address attester)` | `0xd17f8f69` | nonpayable | `—` |
 | `addAttesters(uint64 projectId, address[] attesters)` | `0x9bb6d8ab` | nonpayable | `—` |
 | `addWatcherAttester(uint64 watcherId, address attester)` | `0x93de4bab` | nonpayable | `—` |
 | `authorizeResolver(address resolver)` | `0xaf7b718a` | nonpayable | `—` |
+| `cancelProjectTransfer(uint64 projectId)` | `0x015f0fed` | nonpayable | `—` |
 | `deauthorizeResolver(address resolver)` | `0xb06a2ca9` | nonpayable | `—` |
 | `deregisterProject(uint64 projectId)` | `0x39332138` | nonpayable | `—` |
 | `getAttestationRecord(bytes32 uid)` | `0x225ca270` | view | `uint64 toTimestamp, uint256 energyWh` |
@@ -40,6 +42,7 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `getNextProjectId()` | `0x06c88c2b` | view | `uint64` |
 | `getNextWatcherId()` | `0xfc621379` | view | `uint64` |
 | `getPendingEnergyTypeAdmin()` | `0x54614cc7` | view | `address` |
+| `getPendingProjectTransfer(uint64 projectId)` | `0x09b2689a` | view | `uint64` |
 | `getPendingWatcherOwner(uint64 watcherId)` | `0xabaed435` | view | `address` |
 | `getProject(uint64 projectId)` | `0x9d699a45` | view | `(uint64 watcherId, bool registered, uint8 energyType, string name)` |
 | `getProjectContext(uint64 projectId)` | `0xee8cbc35` | view | `bool registered, uint64 watcherId, uint8 energyType` |
@@ -66,6 +69,7 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `isWatcherSuspended(uint64 watcherId)` | `0x001ffa2f` | view | `bool` |
 | `owner()` | `0x8da5cb5b` | view | `address` |
 | `pendingOwner()` | `0xe30c3978` | view | `address` |
+| `proposeProjectTransfer(uint64 projectId, uint64 toWatcherId)` | `0x01cdd2d4` | nonpayable | `—` |
 | `proxiableUUID()` | `0x52d1902d` | view | `bytes32` |
 | `recordAttestation(bytes32 uid, uint64 projectId, uint64 fromTimestamp, uint64 toTimestamp, uint256 energyWh, address attester, string metadataURI, uint256[] readings)` | `0xaf38188e` | nonpayable | `—` |
 | `recordReplacement(bytes32 oldUid, bytes32 newUid, uint64 projectId, uint64 fromTimestamp, uint64 toTimestamp, uint256 oldEnergyWh, uint256 newEnergyWh, address attester, string metadataURI, uint256[] newReadings)` | `0xcc167644` | nonpayable | `—` |
@@ -82,7 +86,6 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `suspendWatcher(uint64 watcherId, string reason)` | `0x3fc04d1d` | nonpayable | `—` |
 | `transferEnergyTypeAdmin(address newAdmin)` | `0x528a66dc` | nonpayable | `—` |
 | `transferOwnership(address newOwner)` | `0xf2fde38b` | nonpayable | `—` |
-| `transferProject(uint64 projectId, uint64 toWatcherId)` | `0xa74391e3` | nonpayable | `—` |
 | `transferWatcherOwnership(uint64 watcherId, address newOwner)` | `0x5fbdf1b3` | nonpayable | `—` |
 | `unsuspendWatcher(uint64 watcherId)` | `0x2bee33d7` | nonpayable | `—` |
 | `UPGRADE_INTERFACE_VERSION()` | `0xad3cb1cc` | view | `string` |
@@ -106,6 +109,8 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `ProjectDeregistered(uint64)` | `ProjectDeregistered(uint64 indexed projectId)` | projectId | `0x6db5ae2a4467f2b4f78761dc867939c9e9ca2a546324835f6ee295700c876273` |
 | `ProjectMetadataURISet(uint64,string)` | `ProjectMetadataURISet(uint64 indexed projectId, string uri)` | projectId | `0x84d6a78d09089a41ce72e8c8659620805699506f94df89e328a546a09b75cf09` |
 | `ProjectRegistered(uint64,uint64,string,uint8)` | `ProjectRegistered(uint64 indexed projectId, uint64 indexed watcherId, string name, uint8 energyType)` | projectId, watcherId | `0x26067c060a09434ccfebe6434048637b08a4bc8c48eab0587c0c090116e36cdc` |
+| `ProjectTransferCancelled(uint64,uint64,uint64)` | `ProjectTransferCancelled(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId)` | projectId, fromWatcherId, toWatcherId | `0x0557ac5390eb756f371cb666666e07ce5c7acd153b4c2ab7548a64a4561d50f5` |
+| `ProjectTransferProposed(uint64,uint64,uint64)` | `ProjectTransferProposed(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId)` | projectId, fromWatcherId, toWatcherId | `0x5e5268a53bbf525c620bd42f0c0df1b1fa5d4d7c8705016b875a305066a1f1c3` |
 | `ProjectTransferred(uint64,uint64,uint64)` | `ProjectTransferred(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId)` | projectId, fromWatcherId, toWatcherId | `0x6ecf7bcf6f3febd589d55f29eb18f67b74d65bbcf542dc5765fc8630d0f66a3c` |
 | `ResolverAuthorized(address)` | `ResolverAuthorized(address indexed resolver)` | resolver | `0x2c3901e3fb770eb03de86a9d260bd78efb1582f427318c892172df56e3198119` |
 | `ResolverDeauthorized(address)` | `ResolverDeauthorized(address indexed resolver)` | resolver | `0x62de76ce57d7f1bdcf921ae27bb8abeefa20ed655389dabc18c9e7eec0308048` |
@@ -140,6 +145,7 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `InvalidInitialization()` | `0xf92ee8a9` |
 | `InvalidPeriod(uint64 fromTimestamp, uint64 toTimestamp)` | `0x7c332d7e` |
 | `NonSequentialAttestation(uint64 projectId, uint64 expectedFrom, uint64 actualFrom)` | `0x37d23e22` |
+| `NoPendingProjectTransfer(uint64 projectId)` | `0x57241443` |
 | `NotInitializing()` | `0xd7e6bcf8` |
 | `OwnableInvalidOwner(address owner)` | `0x1e4fbdf7` |
 | `OwnableUnauthorizedAccount(address account)` | `0x118cdaa7` |
