@@ -11,7 +11,7 @@
 // isAuthorizedResolver only for the snapshot's resolvers, and attestation storage only where an event of the window
 // wrote it (plus the optional KNOWN_ATTESTATION checks); ids at or above the next watcher / project id are never
 // read. replayEvents lists what an event check cannot see.
-import { Contract, Interface, ZeroAddress, ZeroHash, getAddress, type ContractRunner, type InterfaceAbi, type Log, type Provider } from "ethers";
+import { AbiCoder, Contract, Interface, ZeroAddress, ZeroHash, getAddress, keccak256, type ContractRunner, type InterfaceAbi, type Log, type Provider } from "ethers";
 import { normalizeRuntime, sameBytes32 } from "./dry-run-lib.js";
 
 export const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
@@ -20,6 +20,57 @@ export const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc
 export const EXIT = { PASS: 0, CHECK_FAILED: 1, USAGE_OR_RPC_ERROR: 2 } as const;
 
 export const DEFAULTS = { LOG_CHUNK: 2000, CONFIRMATIONS: 32, CONCURRENCY: 8 } as const;
+
+/**
+ * Storage slots appended by v2 (docs/UPGRADE-v2.md section 2). v1 has no views for them, so the snapshot reads
+ * them raw with eth_getStorageAt: after a rollback to v1 they keep what the first v2 period wrote.
+ */
+export const V2_SLOTS = {
+  ATTESTATION_RECORDS: 22n, // mapping(bytes32 => AttestationRecord): per UID, not enumerable
+  SUSPENDED_WATCHERS: 23n, // mapping(uint64 => bool)
+  PENDING_WATCHER_OWNERS: 24n, // mapping(uint64 => address)
+  PENDING_ENERGY_TYPE_ADMIN: 25n, // address
+  PENDING_PROJECT_TRANSFERS: 26n, // mapping(uint64 => PendingProjectTransfer): two slots per entry
+} as const;
+
+/** Slot of `mapping(uint64 => ...)` entry `key` whose mapping is declared at `slot`. */
+export const uint64MappingSlot = (key: bigint | number, slot: bigint): string =>
+  keccak256(AbiCoder.defaultAbiCoder().encode(["uint64", "uint256"], [key, slot]));
+
+/** A pending project transfer (slot 26 entry): word 0 = proposer (low 20 bytes) | toWatcherId (next 8); word 1 = fromWatcherId. */
+export interface PendingTransfer {
+  toWatcherId: string;
+  fromWatcherId: string;
+  proposer: string;
+}
+
+/** Raw v2 slots read at the snapshot block (decimal-string ids; only non-zero entries are listed). */
+export interface RawV2Storage {
+  /** The 32-byte words at slots 22-26 themselves (a mapping's own slot always reads 0x0; slot 25 is the pending admin). */
+  slots: Record<string, string>;
+  /** Slot 23 entries per watcher id (non-zero = suspended). */
+  suspended: Record<string, boolean>;
+  /** Slot 24 entries per watcher id (address in the low 20 bytes). */
+  pendingWatcherOwner: Record<string, string>;
+  /** Slot 25 (address in the low 20 bytes). */
+  pendingEnergyTypeAdmin: string;
+  /** Slot 26 entries per project id with a non-zero toWatcherId. */
+  pendingProjectTransfer: Record<string, PendingTransfer>;
+}
+
+/**
+ * Read block of MODE=snapshot / MODE=verify: BLOCK when set (pins it exactly, e.g. to take a second-RPC snapshot
+ * of the same block), otherwise latest - CONFIRMATIONS. Throws on a BLOCK above `latest` or CONFIRMATIONS above it.
+ */
+export function readBlock(latest: number, confirmations: number, block: string | undefined): { block: number; pinned: boolean } {
+  if (block !== undefined && block.trim() !== "") {
+    const b = intFromEnv("BLOCK", block, 0, 0);
+    if (b > latest) throw new Error(`BLOCK=${b} is above the chain height ${latest}`);
+    return { block: b, pinned: true };
+  }
+  if (latest < confirmations) throw new Error(`CONFIRMATIONS=${confirmations} exceeds the chain height ${latest}.`);
+  return { block: latest - confirmations, pinned: false };
+}
 
 export interface Snapshot {
   meta: {
@@ -32,7 +83,14 @@ export interface Snapshot {
     /** Addresses whose attester rights were recorded (attester sets cannot be enumerated from views). */
     probes: string[];
     takenAt: string;
+    /**
+     * "v2" if the proxy answered the v2-only view getPendingEnergyTypeAdmin() at blockNumber, else "v1". Decides
+     * the semantics of the events before the next Upgraded. Absent in snapshots written before it existed: v1.
+     */
+    registryVersion?: "v1" | "v2";
   };
+  /** Raw v2 slots 22-26 at blockNumber; absent in older snapshot files (then all treated as zero). */
+  storage?: RawV2Storage;
   /** Flat map key -> JSON-safe value; keys: owner, pendingOwner, energyTypeAdmin, nextWatcherId,
    *  nextProjectId, resolver:<address>, watcher:<id>, project:<id>, energyType:<id>. The attesters arrays of
    *  watcher/project entries follow meta.probes. Numbers are decimal strings. */
@@ -162,6 +220,16 @@ export async function readRegistryState(
   }
   for (const [key, value] of await mapLimit(tasks, concurrency)) values[key] = value;
 
+  const storage = await readRawV2Storage(provider, proxy, blockNumber, nextWatcherId, nextProjectId, concurrency);
+  let registryVersion: "v1" | "v2" = "v2";
+  try {
+    await call("getPendingEnergyTypeAdmin");
+  } catch (error) {
+    // Only a revert (missing function on v1) means v1; transport errors propagate.
+    const reverted = (error as { code?: string }).code === "CALL_EXCEPTION" || /revert/i.test((error as Error).message);
+    if (!reverted) throw error;
+    registryVersion = "v1";
+  }
   const slot = await provider.getStorage(proxy, IMPLEMENTATION_SLOT, blockNumber);
   const network = await provider.getNetwork();
   return {
@@ -173,9 +241,51 @@ export async function readRegistryState(
       resolvers: resolvers.map((r) => getAddress(r)),
       probes,
       takenAt: new Date().toISOString(),
+      registryVersion,
     },
     values: jsonSafe(values) as Record<string, unknown>,
+    storage,
   };
+}
+
+/** Reads slots 22-26 and their per-watcher / per-project entries (slot 22 is keyed by UID: only its own word). */
+export async function readRawV2Storage(
+  provider: Provider,
+  proxy: string,
+  blockNumber: number,
+  nextWatcherId: bigint,
+  nextProjectId: bigint,
+  concurrency: number = DEFAULTS.CONCURRENCY
+): Promise<RawV2Storage> {
+  const read = (slot: bigint | string) => provider.getStorage(proxy, slot, blockNumber);
+  const storage: RawV2Storage = { slots: {}, suspended: {}, pendingWatcherOwner: {}, pendingEnergyTypeAdmin: ZeroAddress, pendingProjectTransfer: {} };
+  for (const slot of Object.values(V2_SLOTS)) storage.slots[slot.toString()] = await read(slot);
+  storage.pendingEnergyTypeAdmin = getAddress("0x" + storage.slots[V2_SLOTS.PENDING_ENERGY_TYPE_ADMIN.toString()].slice(-40));
+  const tasks: Array<() => Promise<void>> = [];
+  for (let w = 1n; w < nextWatcherId; w++) {
+    const id = w.toString();
+    tasks.push(async () => {
+      if (BigInt(await read(uint64MappingSlot(w, V2_SLOTS.SUSPENDED_WATCHERS))) !== 0n) storage.suspended[id] = true;
+      const pending = getAddress("0x" + (await read(uint64MappingSlot(w, V2_SLOTS.PENDING_WATCHER_OWNERS))).slice(-40));
+      if (pending !== ZeroAddress) storage.pendingWatcherOwner[id] = pending;
+    });
+  }
+  for (let p = 1n; p < nextProjectId; p++) {
+    const id = p.toString();
+    tasks.push(async () => {
+      const base = BigInt(uint64MappingSlot(p, V2_SLOTS.PENDING_PROJECT_TRANSFERS));
+      const word0 = BigInt(await read(base));
+      const to = (word0 >> 160n) & 0xffffffffffffffffn;
+      if (to === 0n) return;
+      const from = BigInt(await read(base + 1n)) & 0xffffffffffffffffn;
+      const proposer = getAddress("0x" + (word0 & ((1n << 160n) - 1n)).toString(16).padStart(40, "0"));
+      storage.pendingProjectTransfer[id] = { toWatcherId: to.toString(), fromWatcherId: from.toString(), proposer };
+    });
+  }
+  await mapLimit(tasks, concurrency);
+  // Deterministic key order (tasks finish in any order)
+  const sorted = <T>(r: Record<string, T>) => Object.fromEntries(Object.entries(r).sort(([a], [b]) => Number(BigInt(a) - BigInt(b))));
+  return { ...storage, suspended: sorted(storage.suspended), pendingWatcherOwner: sorted(storage.pendingWatcherOwner), pendingProjectTransfer: sorted(storage.pendingProjectTransfer) };
 }
 
 /** v2 state that v1 views cannot read; replayEvents derives its expected value from v2 events. */
@@ -183,6 +293,8 @@ export interface V2Expectations {
   pendingEnergyTypeAdmin: string;
   pendingWatcherOwner: Record<string, string>;
   suspended: Record<string, boolean>;
+  /** projectId -> pending project transfer; absent or toWatcherId "0" = none. */
+  pendingProjectTransfer: Record<string, PendingTransfer>;
 }
 
 /** Attestation storage the v1 views cannot read, as the events of the window leave it (UIDs lower-case). */
@@ -217,6 +329,8 @@ export interface Replay {
 
 const add = (a: string, b: bigint) => (BigInt(a) + b).toString();
 
+const NO_TRANSFER: PendingTransfer = { toWatcherId: "0", fromWatcherId: "0", proposer: ZeroAddress };
+
 /** Canonical chain order of logs. */
 const byLogPosition = (x: Log, y: Log) => x.blockNumber - y.blockNumber || x.index - y.index;
 
@@ -226,9 +340,12 @@ const byLogPosition = (x: Log, y: Log) => x.blockNumber - y.blockNumber || x.ind
  * it applies to: its "previous" fields (previous owner, source watcher, current admin, old energy, …) and the
  * contract's preconditions (not already suspended, attester not already added, next id, chain tip, …) must hold,
  * otherwise a problem is recorded. A slot forged without an event is therefore caught when a later event states
- * its previous value or depends on it as a precondition. Events before the proxy's Upgraded to a new implementation
- * follow v1 semantics (one-step watcher and admin transfers, no suspension); the registry owner is Ownable2Step in
- * both versions.
+ * its previous value or depends on it as a precondition. The v2-only state starts from the snapshot's raw slots
+ * 23-26 (before.storage; zero when absent), so flags left by an earlier v2 period (re-upgrade after a rollback) and
+ * the state of a v2 proxy (v2 -> v2.x) are expected. Events before the proxy's Upgraded to a new implementation
+ * follow the snapshot's registryVersion: v1 (the default) = one-step watcher, admin and project transfers that leave
+ * slots 24-26 untouched, no suspension or registered-project checks; v2 = the two-step rules. The registry owner is
+ * Ownable2Step in both versions.
  *
  * Checked preconditions: previous owner / admin / watcher owner, the pending one on a v2 accept, suspension state
  * (suspend, unsuspend; no attestation, project registration or project transfer touching a suspended watcher;
@@ -256,7 +373,25 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
       if (v && Array.isArray(v.attesters)) v.attesters = probes.map((a) => v.attesters![rawProbes.indexOf(a)]);
     }
   }
-  const v2: V2Expectations = { pendingEnergyTypeAdmin: ZeroAddress, pendingWatcherOwner: {}, suspended: {} };
+  const seed = before.storage;
+  const v2: V2Expectations = {
+    pendingEnergyTypeAdmin: seed ? getAddress(seed.pendingEnergyTypeAdmin) : ZeroAddress,
+    pendingWatcherOwner: Object.fromEntries(Object.entries(seed?.pendingWatcherOwner ?? {}).map(([k, a]) => [k, getAddress(a)])),
+    suspended: { ...(seed?.suspended ?? {}) },
+    pendingProjectTransfer: Object.fromEntries(Object.entries(seed?.pendingProjectTransfer ?? {}).map(([k, t]) => [k, { ...t, proposer: getAddress(t.proposer) }])),
+  };
+  const snapshotIsV2 = before.meta.registryVersion === "v2";
+  // On a v1 snapshot, a set slot 24-26 entry was left by an earlier v2 period (rollback): after the re-upgrade it
+  // can be accepted again, which the contract allows but nobody re-approved. Accepting it is reported as a
+  // problem until a new proposal (or a cancel) replaces it. Keys: "admin", "watcher:<id>", "project:<id>".
+  const stale = new Set<string>();
+  if (!snapshotIsV2 && seed) {
+    if (getAddress(seed.pendingEnergyTypeAdmin) !== ZeroAddress) stale.add("admin");
+    for (const id of Object.keys(seed.pendingWatcherOwner)) stale.add(`watcher:${id}`);
+    for (const id of Object.keys(seed.pendingProjectTransfer)) stale.add(`project:${id}`);
+  }
+  const staleAccept = (key: string, at: string, what: string) =>
+    expect(!stale.has(key), `${at}: ${what} accepts a proposal left in storage by an earlier v2 period (stale since the rollback; neutralize it before running this check, see docs/UPGRADE-v2.md section 5)`);
   const upgrades: Replay["upgrades"] = [];
   const problems: string[] = [];
   // UIDs introduced in the window (lower-case) -> where and with what energy; older UIDs are not in the snapshot.
@@ -265,6 +400,8 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
   const v2Introduced = new Set<string>(); // UIDs introduced after the upgrade (they carry a v2 record)
   const attestations: AttestationExpectations = { replacements: [], periodStarts: {}, records: [], withoutRecord: [], unreplaced: [] };
   let upgraded = false;
+  /** v2 rules apply: the snapshot proxy already ran v2, or it was upgraded after the snapshot. */
+  const v2Rules = () => snapshotIsV2 || upgraded;
   let initialized = 0;
   let applied = 0;
 
@@ -293,12 +430,13 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
     const w = watcher(p.watcherId, at);
     if (w) w[field] = add(w[field], delta);
   };
+  // v1 does not enforce suspension (a flag left by an earlier v2 period has no effect until v2 runs again).
   const notSuspended = (watcherId: unknown, at: string, what: string) =>
-    expect(!v2.suspended[String(watcherId)], `${at}: ${what} but watcher ${watcherId} is suspended in the expected state`);
+    expect(!v2Rules() || !v2.suspended[String(watcherId)], `${at}: ${what} but watcher ${watcherId} is suspended in the expected state`);
   const introduce = (uid: string, projectId: string, from: string, to: string, energyWh: bigint) => {
     introduced.set(uid, { projectId, from, to, energyWh });
     attestations.periodStarts[`${projectId}:${from}`] = { uid, toTimestamp: to };
-    if (upgraded) {
+    if (v2Rules()) {
       v2Introduced.add(uid);
       attestations.records.push({ uid, toTimestamp: to, energyWh: energyWh.toString() });
     }
@@ -348,7 +486,7 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
       }
       case "EnergyTypeRegistered": {
         const key = `energyType:${a.id}`;
-        if (upgraded) expect((expected[key] as { registered: boolean }).registered === false, `${at}: EnergyTypeRegistered ${a.id} but it is already registered in the expected state`);
+        if (v2Rules()) expect((expected[key] as { registered: boolean }).registered === false, `${at}: EnergyTypeRegistered ${a.id} but it is already registered in the expected state`);
         expected[key] = { registered: true, name: a.name };
         break;
       }
@@ -362,13 +500,18 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
       case "EnergyTypeAdminTransferStarted":
         expect(getAddress(a.currentAdmin) === expected.energyTypeAdmin, `${at}: EnergyTypeAdminTransferStarted by ${a.currentAdmin} but the expected admin is ${expected.energyTypeAdmin}`);
         v2.pendingEnergyTypeAdmin = getAddress(a.pendingAdmin);
+        stale.delete("admin");
         break;
       case "EnergyTypeAdminTransferred":
         expect(getAddress(a.previousAdmin) === expected.energyTypeAdmin, `${at}: EnergyTypeAdminTransferred from ${a.previousAdmin} but the expected admin is ${expected.energyTypeAdmin}`);
-        // v1 transfers in one step; since v2 only the pending admin can accept.
-        if (upgraded) expect(getAddress(a.newAdmin) === v2.pendingEnergyTypeAdmin, `${at}: EnergyTypeAdminTransferred to ${a.newAdmin} but the expected pending admin is ${v2.pendingEnergyTypeAdmin}`);
+        // v1 transfers in one step and never touches slot 25; since v2 only the pending admin can accept.
+        if (v2Rules()) {
+          expect(getAddress(a.newAdmin) === v2.pendingEnergyTypeAdmin, `${at}: EnergyTypeAdminTransferred to ${a.newAdmin} but the expected pending admin is ${v2.pendingEnergyTypeAdmin}`);
+          staleAccept("admin", at, `EnergyTypeAdminTransferred to ${a.newAdmin}`);
+          v2.pendingEnergyTypeAdmin = ZeroAddress;
+          stale.delete("admin");
+        }
         expected.energyTypeAdmin = getAddress(a.newAdmin);
-        v2.pendingEnergyTypeAdmin = ZeroAddress;
         break;
       case "WatcherRegistered": {
         const id = BigInt(a.watcherId);
@@ -389,6 +532,7 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         if (!w) break;
         expect(getAddress(a.currentOwner) === w.owner, `${at}: WatcherOwnershipTransferStarted watcher ${a.watcherId} by ${a.currentOwner} but the expected owner is ${w.owner}`);
         v2.pendingWatcherOwner[a.watcherId.toString()] = getAddress(a.pendingOwner);
+        stale.delete(`watcher:${a.watcherId}`);
         break;
       }
       case "WatcherOwnershipTransferred": {
@@ -396,12 +540,15 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         if (!w) break;
         const id = a.watcherId.toString();
         expect(getAddress(a.previousOwner) === w.owner, `${at}: WatcherOwnershipTransferred watcher ${id} from ${a.previousOwner} but the expected owner is ${w.owner}`);
-        if (upgraded) {
+        // v1 transfers in one step and never touches slot 24.
+        if (v2Rules()) {
           const pending = v2.pendingWatcherOwner[id] ?? ZeroAddress;
           expect(getAddress(a.newOwner) === pending, `${at}: WatcherOwnershipTransferred watcher ${id} to ${a.newOwner} but the expected pending owner is ${pending}`);
+          staleAccept(`watcher:${id}`, at, `WatcherOwnershipTransferred watcher ${id} to ${a.newOwner}`);
+          v2.pendingWatcherOwner[id] = ZeroAddress;
+          stale.delete(`watcher:${id}`);
         }
         w.owner = getAddress(a.newOwner);
-        v2.pendingWatcherOwner[id] = ZeroAddress;
         break;
       }
       case "WatcherSuspended":
@@ -463,6 +610,19 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         expect(p.watcherId === a.fromWatcherId.toString(), `${at}: ProjectTransferred project ${id} from watcher ${a.fromWatcherId} but the expected watcher is ${p.watcherId}`);
         notSuspended(a.fromWatcherId, at, `ProjectTransferred project ${id}`);
         if (a.toWatcherId.toString() !== a.fromWatcherId.toString()) notSuspended(a.toWatcherId, at, `ProjectTransferred project ${id}`);
+        // v2: emitted by acceptProjectTransfer, which needs the matching proposal and clears it. v1 (one-step
+        // transferProject) never touches slot 26.
+        // The proposal must still be valid: same target, same source, source still owned by the proposer.
+        if (v2Rules()) {
+          const pending = v2.pendingProjectTransfer[id] ?? NO_TRANSFER;
+          expect(
+            pending.toWatcherId === a.toWatcherId.toString() && pending.fromWatcherId === a.fromWatcherId.toString() && pending.proposer === from.owner,
+            `${at}: ProjectTransferred project ${id} from watcher ${a.fromWatcherId} (owner ${from.owner}) to watcher ${a.toWatcherId} but the expected pending transfer is ${JSON.stringify(pending)}`
+          );
+          staleAccept(`project:${id}`, at, `ProjectTransferred project ${id} to watcher ${a.toWatcherId}`);
+          delete v2.pendingProjectTransfer[id];
+          stale.delete(`project:${id}`);
+        }
         // Totals move from one watcher to the other (equal ids: net zero).
         from.generated = add(from.generated, -BigInt(p.generated));
         from.consumed = add(from.consumed, -BigInt(p.consumed));
@@ -480,8 +640,31 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         p.watcherId = a.toWatcherId.toString();
         break;
       }
+      case "ProjectTransferProposed":
+      case "ProjectTransferCancelled": {
+        const id = a.projectId.toString();
+        // Cancelling is allowed on a deregistered project; proposing is not.
+        const p = parsed.name === "ProjectTransferProposed" ? registeredProject(a.projectId, at, parsed.name) : project(a.projectId, at);
+        if (!p || !watcher(a.fromWatcherId, at) || !watcher(a.toWatcherId, at)) break;
+        expect(p.watcherId === a.fromWatcherId.toString(), `${at}: ${parsed.name} project ${id} from watcher ${a.fromWatcherId} but the expected watcher is ${p.watcherId}`);
+        if (parsed.name === "ProjectTransferProposed") {
+          const from = watcher(a.fromWatcherId, at)!;
+          expect(getAddress(a.proposer) === from.owner, `${at}: ProjectTransferProposed project ${id} by ${a.proposer} but the expected owner of watcher ${a.fromWatcherId} is ${from.owner}`);
+          notSuspended(a.fromWatcherId, at, `ProjectTransferProposed project ${id}`);
+          notSuspended(a.toWatcherId, at, `ProjectTransferProposed project ${id}`);
+          v2.pendingProjectTransfer[id] = { toWatcherId: a.toWatcherId.toString(), fromWatcherId: a.fromWatcherId.toString(), proposer: getAddress(a.proposer) };
+          stale.delete(`project:${id}`);
+        } else {
+          // Cancel names the current source watcher and the pending target (the proposal may be stale).
+          const pending = v2.pendingProjectTransfer[id] ?? NO_TRANSFER;
+          expect(pending.toWatcherId === a.toWatcherId.toString(), `${at}: ProjectTransferCancelled project ${id} to watcher ${a.toWatcherId} but the expected pending transfer is ${JSON.stringify(pending)}`);
+          delete v2.pendingProjectTransfer[id];
+          stale.delete(`project:${id}`);
+        }
+        break;
+      }
       case "EnergyAttested": {
-        const p = upgraded ? registeredProject(a.projectId, at, "EnergyAttested") : project(a.projectId, at);
+        const p = v2Rules() ? registeredProject(a.projectId, at, "EnergyAttested") : project(a.projectId, at);
         if (!p) break;
         expect(p.lastTimestamp === "0" || p.lastTimestamp === a.fromTimestamp.toString(), `${at}: EnergyAttested project ${a.projectId} from ${a.fromTimestamp} but the expected chain tip is ${p.lastTimestamp}`);
         expect(a.energyType.toString() === p.energyType, `${at}: EnergyAttested project ${a.projectId} with energy type ${a.energyType} but the expected type is ${p.energyType}`);
@@ -493,7 +676,7 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
       }
       case "EnergyReplaced": {
         // Allowed while the watcher is suspended (the contract lets it correct its data).
-        const p = upgraded ? registeredProject(a.projectId, at, "EnergyReplaced") : project(a.projectId, at);
+        const p = v2Rules() ? registeredProject(a.projectId, at, "EnergyReplaced") : project(a.projectId, at);
         if (!p) break;
         const oldUid = a.oldUid.toLowerCase();
         const [projectId, from, to] = [a.projectId.toString(), a.fromTimestamp.toString(), a.toTimestamp.toString()];
@@ -520,7 +703,10 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         problems.push(`${at}: event ${parsed.name} is not handled by the replay`);
     }
   }
-  attestations.withoutRecord = [...new Set([...introduced.keys(), ...replacedBy.keys()])].filter((uid) => !v2Introduced.has(uid));
+  // A UID replaced in the window but older than the snapshot has a record only if v2 recorded it, which a v2
+  // snapshot cannot tell: it is checked for absence only when the snapshot proxy ran v1.
+  const olderReplaced = snapshotIsV2 ? [] : [...replacedBy.keys()];
+  attestations.withoutRecord = [...new Set([...introduced.keys(), ...olderReplaced])].filter((uid) => !v2Introduced.has(uid));
   attestations.unreplaced = [...introduced.keys()].filter((uid) => !replacedBy.has(uid));
   return { expected, v2, attestations, upgrades, initialized, problems, applied };
 }
@@ -639,7 +825,7 @@ async function postUpgradeChecks(
   checks.push(["UPGRADE_INTERFACE_VERSION() = 5.0.0", (await call("UPGRADE_INTERFACE_VERSION")) === "5.0.0"]);
   const pendingAdmin = await call("getPendingEnergyTypeAdmin");
   checks.push([
-    `getPendingEnergyTypeAdmin() = ${replay.v2.pendingEnergyTypeAdmin} (0x0 unless proposed after the snapshot; found ${pendingAdmin})`,
+    `getPendingEnergyTypeAdmin() = ${replay.v2.pendingEnergyTypeAdmin} (the snapshot's raw slot 25 plus the v2 events since the snapshot; found ${pendingAdmin})`,
     pendingAdmin === replay.v2.pendingEnergyTypeAdmin,
   ]);
   checks.push(["hasAttestationRecord(0x0) = false", (await call("hasAttestationRecord", ZeroHash)) === false]);
@@ -653,7 +839,7 @@ async function postUpgradeChecks(
     if (pending !== (replay.v2.pendingWatcherOwner[id] ?? ZeroAddress)) watcherIssues.push(`watcher ${id} pending owner ${pending}`);
   }
   checks.push([
-    `isWatcherSuspended / getPendingWatcherOwner match the v2 events since the snapshot for every watcher (false / 0x0 otherwise)${watcherIssues.length ? ": " + watcherIssues.join("; ") : ""}`,
+    `isWatcherSuspended / getPendingWatcherOwner match the snapshot's raw slots 23-24 plus the v2 events since the snapshot for every watcher (false / 0x0 otherwise)${watcherIssues.length ? ": " + watcherIssues.join("; ") : ""}`,
     watcherIssues.length === 0,
   ]);
   const nextProjectId = BigInt(after.values.nextProjectId as string);
@@ -664,6 +850,17 @@ async function postUpgradeChecks(
     contextOk &&= registered === project.registered && watcherId === project.watcherId && energyType === project.energyType;
   }
   checks.push(["getProjectContext(p) matches getProject(p) for every project", contextOk]);
+  const transferIssues: string[] = [];
+  for (let p = 1n; p < nextProjectId; p++) {
+    const id = p.toString();
+    const [to, from, proposer] = await call("getPendingProjectTransfer", p);
+    const found = { toWatcherId: to.toString(), fromWatcherId: from.toString(), proposer: getAddress(proposer) };
+    if (JSON.stringify(found) !== JSON.stringify(replay.v2.pendingProjectTransfer[id] ?? NO_TRANSFER)) transferIssues.push(`project ${id} pending transfer ${JSON.stringify(found)}`);
+  }
+  checks.push([
+    `getPendingProjectTransfer matches the snapshot's raw slot 26 plus the v2 events since the snapshot for every project (none otherwise)${transferIssues.length ? ": " + transferIssues.join("; ") : ""}`,
+    transferIssues.length === 0,
+  ]);
   // Attestation storage written in the window (v2-only views; also covers UIDs older than the snapshot).
   const { replacements, periodStarts, records, withoutRecord, unreplaced } = replay.attestations;
   const replacementIssues: string[] = [];
@@ -724,7 +921,10 @@ async function postUpgradeChecks(
       `KNOWN_ATTESTATION: getAttestedPeriodUID(${k.projectId}, ${k.fromTimestamp}, ${k.toTimestamp}) = ${k.uid}`,
       sameBytes32(await call("getAttestedPeriodUID", k.projectId, k.fromTimestamp, k.toTimestamp), k.uid),
     ]);
-    checks.push(["KNOWN_ATTESTATION: hasAttestationRecord(uid) = false (v1 unit)", (await call("hasAttestationRecord", k.uid)) === false]);
+    // On a v2 snapshot (v2 -> v2.x) the known attestation may be a v2 unit with a record: no absence check.
+    if (before.meta.registryVersion !== "v2") {
+      checks.push(["KNOWN_ATTESTATION: hasAttestationRecord(uid) = false (v1 unit)", (await call("hasAttestationRecord", k.uid)) === false]);
+    }
   }
 }
 

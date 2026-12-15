@@ -6,7 +6,7 @@ import { AbiCoder, Interface, ZeroAddress, ZeroHash, getAddress, keccak256, type
 import { readFileSync } from "node:fs";
 import hre from "hardhat";
 import type { NetworkConnection } from "hardhat/types/network.js";
-import { attest, deployStack, upgradeToV2 } from "./helpers.js";
+import { attest, deployStack, transferProjectV2, upgradeToV2, v1TransferProject } from "./helpers.js";
 import { getStorageLayout, mappingSlot } from "./storageLayout.js";
 import {
   attesterAddedTopics,
@@ -15,6 +15,7 @@ import {
   compareValues,
   intFromEnv,
   mapLimit,
+  readBlock,
   readRegistryState,
   registryLogs,
   replayEvents,
@@ -86,8 +87,11 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
     await registry.connect(watcherOwner).transferWatcherOwnership(1, signers[6].address); // v1: one step
     const impl = await upgradeToV2(connection, stack);
     // v2 activity after the upgrade
-    await registry.connect(signers[6]).transferProject(1, 2);
-    await registry.connect(signers[6]).transferProject(3, 1); // self-transfer: moves to the end of the list
+    await transferProjectV2(stack, signers[6], signers[5], 1, 2);
+    await transferProjectV2(stack, signers[6], signers[6], 3, 1); // self-transfer: moves to the end of the list
+    await registry.connect(signers[5]).proposeProjectTransfer(2, 1); // proposal only
+    await registry.connect(signers[5]).proposeProjectTransfer(1, 1); // proposed, then cancelled
+    await registry.connect(signers[5]).cancelProjectTransfer(1);
     await registry.connect(signers[5]).setProjectMetadataURI(1, "ipfs://x");
     await registry.connect(signers[5]).addAttester(1, signers[8].address);
     await registry.connect(signers[5]).removeAttester(2, attester.address);
@@ -114,6 +118,7 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       pendingEnergyTypeAdmin: signers[4].address,
       pendingWatcherOwner: { "1": signers[7].address, "2": ZeroAddress },
       suspended: { "3": true },
+      pendingProjectTransfer: { "2": { toWatcherId: "1", fromWatcherId: "2", proposer: signers[5].address } },
     });
     expect(result.after.values["watcher:2"]).to.deep.include({ owner: signers[4].address, projects: ["2", "1"], generated: "575", consumed: "45" });
     expect(result.after.values["watcher:1"]).to.deep.include({ projects: ["3"], attesters: [false, false] });
@@ -225,7 +230,7 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
         const slot = mappingSlot("uint64", 2, c.entry("_projects").slot); // project 2 (watcher 2, consumer, no energy)
         const word = (await c.provider.getStorage(c.stack.proxyAddress, slot)).slice(2);
         await setStorage(c.connection, c.stack.proxyAddress, slot, "0x" + word.slice(0, 48) + "0000000000000001"); // watcherId 2 -> 1
-        await c.stack.registry.connect(c.stack.watcherOwner).transferProject(2, 1);
+        await transferProjectV2(c.stack, c.stack.watcherOwner, c.stack.watcherOwner, 2, 1);
       });
       expectFail(result, /ProjectTransferred project 2 from watcher 1 but the expected watcher is 2/);
     });
@@ -466,6 +471,7 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       ["WatcherAttesterAdded", [2, B], ["watcher:2.attesters: expected [false], found [true]"]],
       ["ProjectMetadataURISet", [2, "ipfs://m"], ['project:2.metadataURI: expected "", found "ipfs://m"']],
       ["ProjectDeregistered", [1], ["project:1.registered: expected true, found false"]],
+      ["ProjectTransferProposed", [1, 1, 2, A], []],
       ["ProjectTransferred", [1, 1, 2], [
         'project:1.watcherId: expected "1", found "2"', 'watcher:1.generated: expected "100", found "0"', 'watcher:1.projects: expected ["1","2"], found ["2"]',
         'watcher:2.generated: expected "0", found "100"', 'watcher:2.projects: expected [], found ["1"]']],
@@ -555,11 +561,29 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       expect(problems([log("ProjectRegistered", [3, 2, "P3", 13])])).to.deep.equal([]);
       // A suspended watcher cannot attest, register or move projects; it can still correct (replace) its data
       const suspend1 = log("WatcherSuspended", [1, "r"]);
-      expect(problems([suspend1, log("EnergyAttested", [1, u1, 60, 120, 30, B, 1, "", [30]])])).to.deep.equal(["EnergyAttested project 1 but watcher 1 is suspended in the expected state"]);
-      expect(problems([suspend1, log("ProjectRegistered", [3, 1, "P3", 0])])).to.deep.equal(["ProjectRegistered 3 but watcher 1 is suspended in the expected state"]);
-      expect(problems([suspend1, log("ProjectTransferred", [1, 1, 2])])).to.deep.equal(["ProjectTransferred project 1 but watcher 1 is suspended in the expected state"]);
-      expect(problems([log("WatcherSuspended", [2, "r"]), log("ProjectTransferred", [1, 1, 2])])).to.deep.equal(["ProjectTransferred project 1 but watcher 2 is suspended in the expected state"]);
-      expect(problems([suspend1, replace(u1, u2)])).to.deep.equal([]);
+      const propose12 = log("ProjectTransferProposed", [1, 1, 2, A]);
+      expect(problems([up, suspend1, log("EnergyAttested", [1, u1, 60, 120, 30, B, 1, "", [30]])])).to.deep.equal(["EnergyAttested project 1 but watcher 1 is suspended in the expected state"]);
+      expect(problems([up, suspend1, log("ProjectRegistered", [3, 1, "P3", 0])])).to.deep.equal(["ProjectRegistered 3 but watcher 1 is suspended in the expected state"]);
+      expect(problems([up, propose12, suspend1, log("ProjectTransferred", [1, 1, 2])])).to.deep.equal(["ProjectTransferred project 1 but watcher 1 is suspended in the expected state"]);
+      expect(problems([up, propose12, log("WatcherSuspended", [2, "r"]), log("ProjectTransferred", [1, 1, 2])])).to.deep.equal(["ProjectTransferred project 1 but watcher 2 is suspended in the expected state"]);
+      expect(problems([up, suspend1, propose12])).to.deep.equal(["ProjectTransferProposed project 1 but watcher 1 is suspended in the expected state"]);
+      expect(problems([up, suspend1, replace(u1, u2)])).to.deep.equal([]);
+      // v1 rules (before the Upgraded of a v1 snapshot): v1 does not enforce suspension
+      expect(problems([suspend1, log("EnergyAttested", [1, u1, 60, 120, 30, B, 1, "", [30]])])).to.deep.equal([]);
+      // Two-step project transfer (v2): accept needs the matching proposal, by the current source owner
+      expect(problems([up, log("ProjectTransferred", [1, 1, 2])])).to.deep.equal([
+        `ProjectTransferred project 1 from watcher 1 (owner ${A}) to watcher 2 but the expected pending transfer is {"toWatcherId":"0","fromWatcherId":"0","proposer":"${ZeroAddress}"}`,
+      ]);
+      expect(problems([up, propose12, log("ProjectTransferred", [1, 1, 2])])).to.deep.equal([]);
+      expect(problems([up, log("ProjectTransferProposed", [1, 1, 2, B])])).to.deep.equal([`ProjectTransferProposed project 1 by ${B} but the expected owner of watcher 1 is ${A}`]);
+      expect(problems([up, propose12, log("ProjectTransferCancelled", [1, 1, 2]), log("ProjectTransferred", [1, 1, 2])])).to.have.length(1);
+      expect(problems([up, log("ProjectTransferCancelled", [1, 1, 2])])).to.deep.equal([
+        `ProjectTransferCancelled project 1 to watcher 2 but the expected pending transfer is {"toWatcherId":"0","fromWatcherId":"0","proposer":"${ZeroAddress}"}`,
+      ]);
+      // A proposal made by the previous owner of the source watcher is stale (the contract reverts StaleProjectTransfer)
+      expect(problems([up, propose12, log("WatcherOwnershipTransferStarted", [1, A, B]), log("WatcherOwnershipTransferred", [1, A, B]), log("ProjectTransferred", [1, 1, 2])])).to.have.length(1);
+      // v1 rules: the one-step transfer needs no proposal
+      expect(problems([log("ProjectTransferred", [1, 1, 2])])).to.deep.equal([]);
     });
 
     it("logs are replayed in (blockNumber, index) order whatever order they arrive in", function () {
@@ -625,6 +649,146 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
     const result = await verifyNow(provider, old);
     expect(result.mismatches).to.deep.equal([]);
     expect(failed(result.checks)).to.deep.equal([]);
+  });
+
+  describe("BLOCK pin, raw v2 slots, re-upgrade and v2 -> v2.x", function () {
+    it("readBlock: BLOCK pins the read block exactly; otherwise latest - CONFIRMATIONS", function () {
+      expect(readBlock(100, 32, undefined)).to.deep.equal({ block: 68, pinned: false });
+      expect(readBlock(100, 32, " ")).to.deep.equal({ block: 68, pinned: false });
+      expect(readBlock(100, 32, "90")).to.deep.equal({ block: 90, pinned: true });
+      expect(readBlock(100, 32, "100")).to.deep.equal({ block: 100, pinned: true });
+      expect(() => readBlock(100, 32, "101")).to.throw(/BLOCK=101 is above the chain height 100/);
+      expect(() => readBlock(100, 32, "-1")).to.throw(/BLOCK must be an integer >= 0/);
+      expect(() => readBlock(10, 32, undefined)).to.throw(/CONFIRMATIONS=32 exceeds the chain height 10/);
+    });
+
+    it("a pinned block gives the same snapshot values whatever the chain did afterwards", async function () {
+      const { stack, provider, before } = await v1WithActivity();
+      await attest(stack, stack.attester, 1, 1060, [70n]);
+      const again = await readRegistryState(provider, abi, stack.proxyAddress, before.meta.resolvers, before.meta.blockNumber, before.meta.probes);
+      expect(again.values).to.deep.equal(before.values);
+      expect(again.storage).to.deep.equal(before.storage);
+    });
+
+    async function v2Proxy() {
+      const connection = await hre.network.connect();
+      const stack = await deployStack(connection, "EnergyRegistry");
+      const { registry, attester, watcherOwner, signers, owner } = stack;
+      await registry.connect(watcherOwner).registerWatcher("W1");
+      await registry.connect(signers[5]).registerWatcher("W2");
+      await registry.connect(watcherOwner).registerProject(1, "P1", 1);
+      await registry.connect(signers[5]).registerProject(2, "P2", 0);
+      await registry.connect(watcherOwner).addAttester(1, attester.address);
+      await registry.connect(signers[5]).addAttester(2, attester.address);
+      await attest(stack, attester, 1, 1000, [500n]);
+      await registry.connect(owner).suspendWatcher(2, "review");
+      await registry.connect(watcherOwner).transferWatcherOwnership(1, signers[7].address);
+      await registry.connect(owner).transferEnergyTypeAdmin(signers[8].address);
+      await registry.connect(watcherOwner).proposeProjectTransfer(1, 1);
+      const provider = connection.ethers.provider as unknown as Provider;
+      return { connection, stack, provider, resolver: await stack.resolver.getAddress() };
+    }
+    const raw = (s: { signers: Array<{ address: string }>; watcherOwner: { address: string } }) => ({
+      suspended: { "2": true },
+      pendingWatcherOwner: { "1": s.signers[7].address },
+      pendingEnergyTypeAdmin: s.signers[8].address,
+      pendingProjectTransfer: { "1": { toWatcherId: "1", fromWatcherId: "1", proposer: s.watcherOwner.address } },
+    });
+
+    it("snapshot reads slots 22-26 raw: a v1 proxy has none set, a v2 proxy shows its suspensions and proposals", async function () {
+      const { before } = await v1WithActivity();
+      expect(before.meta.registryVersion).to.equal("v1");
+      expect(before.storage).to.deep.include({ suspended: {}, pendingWatcherOwner: {}, pendingEnergyTypeAdmin: ZeroAddress, pendingProjectTransfer: {} });
+      expect(Object.keys(before.storage!.slots)).to.deep.equal(["22", "23", "24", "25", "26"]);
+      const { stack, provider, resolver } = await v2Proxy();
+      const snap = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], await provider.getBlockNumber());
+      expect(snap.meta.registryVersion).to.equal("v2");
+      expect(snap.storage).to.deep.include(raw(stack));
+      expect(BigInt(snap.storage!.slots["25"])).to.equal(BigInt(stack.signers[8].address));
+      expect(BigInt(snap.storage!.slots["23"])).to.equal(0n); // a mapping's own slot is always empty
+      // The raw reads agree with the v2 views
+      expect(await stack.registry.getPendingProjectTransfer(1)).to.deep.equal([1n, 1n, stack.watcherOwner.address]);
+    });
+
+    it("re-upgrade after a rollback: stale slot 23-26 values are expected, v1-window activity of a suspended watcher passes", async function () {
+      const { connection, stack, provider, resolver } = await v2Proxy();
+      const { registry, attester, owner, signers } = stack;
+      const v1 = await (await connection.ethers.getContractFactory("EnergyRegistryV1")).deploy();
+      await registry.connect(owner).upgradeToAndCall(await v1.getAddress(), "0x"); // rollback
+      const before = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], await provider.getBlockNumber(), [attester.address]);
+      expect(before.meta.registryVersion).to.equal("v1");
+      expect(before.storage).to.deep.include(raw(stack));
+      // v1 does not enforce the stale suspension of watcher 2
+      await attest(stack, attester, 2, 5000, [40n]);
+      await upgradeToV2(connection, stack);
+      let result = await verifyNow(provider, before);
+      expect(result.replay.problems).to.deep.equal([]);
+      expect(result.mismatches).to.deep.equal([]);
+      expect(failed(result.checks)).to.deep.equal([]);
+      // Neutralizing after the re-upgrade (doc section 5) verifies too
+      await registry.connect(owner).unsuspendWatcher(2);
+      await registry.connect(stack.watcherOwner).transferWatcherOwnership(1, stack.watcherOwner.address);
+      await registry.connect(stack.watcherOwner).cancelProjectTransfer(1);
+      result = await verifyNow(provider, before);
+      expect(result.replay.problems).to.deep.equal([]);
+      expect(failed(result.checks)).to.deep.equal([]);
+      // Accepting a stale proposal that nobody renewed is reported
+      await registry.connect(signers[8]).acceptEnergyTypeAdmin();
+      result = await verifyNow(provider, before);
+      expect(result.replay.problems.join("\n")).to.match(/EnergyTypeAdminTransferred to .* accepts a proposal left in storage by an earlier v2 period/);
+    });
+
+    it("re-upgrade: a v1 one-step transfer leaves slot 26, and the stale proposal cannot be accepted", async function () {
+      const { connection, stack, provider, resolver } = await v2Proxy();
+      const { registry, owner, watcherOwner } = stack;
+      await registry.connect(watcherOwner).registerWatcher("W3"); // watcher 3, same owner
+      const v1 = await (await connection.ethers.getContractFactory("EnergyRegistryV1")).deploy();
+      await registry.connect(owner).upgradeToAndCall(await v1.getAddress(), "0x");
+      const before = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], await provider.getBlockNumber());
+      await v1TransferProject(stack, watcherOwner, 1, 3);
+      await upgradeToV2(connection, stack);
+      await expect(registry.connect(watcherOwner).acceptProjectTransfer(1)).to.be.revertedWithCustomError(registry, "StaleProjectTransfer");
+      const result = await verifyNow(provider, before);
+      expect(result.replay.problems).to.deep.equal([]);
+      expect(failed(result.checks)).to.deep.equal([]);
+      expect(result.replay.v2.pendingProjectTransfer["1"]).to.deep.equal({ toWatcherId: "1", fromWatcherId: "1", proposer: watcherOwner.address });
+    });
+
+    it("v2 -> v2.x: the snapshot of a v2 proxy verifies with v2 rules before the Upgraded", async function () {
+      const { connection, stack, provider, resolver } = await v2Proxy();
+      const { registry, attester, owner, signers } = stack;
+      const before = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], await provider.getBlockNumber(), [attester.address]);
+      // v2 activity before the upgrade: accept the pending proposals, a replacement of a v2 unit
+      const pre = await registry.getAttestedPeriodStartUID(1, 1000);
+      await registry.connect(signers[7]).acceptWatcherOwnership(1);
+      await registry.connect(signers[8]).acceptEnergyTypeAdmin();
+      await attest(stack, attester, 1, 1000, [600n], { refUID: pre }); // its record exists (v2): no absence check
+      await registry.connect(owner).unsuspendWatcher(2);
+      await registry.connect(signers[7]).proposeProjectTransfer(1, 2);
+      await upgradeToV2(connection, stack); // the "v2.x" implementation
+      await registry.connect(signers[5]).acceptProjectTransfer(1);
+      await attest(stack, attester, 1, 1060, [5n]);
+      const result = await verifyAgainstSnapshot(provider, abi, before, await provider.getBlockNumber(), {
+        knownAttestation: { projectId: "1", fromTimestamp: "1000", toTimestamp: "1060", uid: (await registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase() },
+      });
+      expect(result.replay.problems).to.deep.equal([]);
+      expect(result.mismatches).to.deep.equal([]);
+      expect(failed(result.checks)).to.deep.equal([]);
+      expect(result.after.values["watcher:2"]).to.deep.include({ owner: signers[5].address, projects: ["2", "1"], generated: "605" });
+    });
+
+    it("v2 -> v2.x: an event that breaks a v2 rule before the Upgraded is caught (suspended watcher in the snapshot)", async function () {
+      const { connection, stack, provider, resolver } = await v2Proxy();
+      const before = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], await provider.getBlockNumber());
+      // Forge the suspension of watcher 2 off, attest, forge it back on (no events): the replay knows it is suspended
+      const slot = BigInt(keccak256(AbiCoder.defaultAbiCoder().encode(["uint64", "uint256"], [2, SUSPENDED_WATCHERS_SLOT])));
+      await setStorage(connection, stack.proxyAddress, slot, ZeroHash);
+      await attest(stack, stack.attester, 2, 5000, [40n]);
+      await setStorage(connection, stack.proxyAddress, slot, "0x" + "1".padStart(64, "0"));
+      await upgradeToV2(connection, stack);
+      const result = await verifyNow(provider, before);
+      expect(result.replay.problems.join("\n")).to.match(/EnergyAttested project 2 but watcher 2 is suspended in the expected state/);
+    });
   });
 
   it("helpers: integer env values, bounded concurrency, log chunk guard, code classification", async function () {

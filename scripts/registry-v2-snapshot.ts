@@ -17,22 +17,29 @@
 //   With no probes, attester rights are NOT recorded or compared (a warning is printed).
 // - LOG_CHUNK (default 2000, integer >= 1): block range of each eth_getLogs call.
 // - CONFIRMATIONS (default 32, integer >= 0): both modes read at latest block - CONFIRMATIONS, so a reorg of
-//   the newest blocks cannot change the pinned block. CONCURRENCY (default 8, integer >= 1): parallel eth_calls.
+//   the newest blocks cannot change the pinned block. BLOCK (integer >= 0, <= latest) replaces that rule and
+//   pins the read block exactly (e.g. a second-RPC snapshot of the first one's block, then compare the two
+//   files' values). CONCURRENCY (default 8, integer >= 1): parallel eth_calls.
 //   Reads are pinned to that block: if the RPC prunes state older than ~128 blocks (about 4 min on Polygon,
 //   about 2 min on Celo), a large registry may need an archive RPC.
 // - snapshot: reads every value the §4 checklist compares (owner, pending owner, energy type admin, next ids,
 //   isAuthorizedResolver, every watcher, every project, energy types 0-255) at the pinned block, plus the
 //   EIP-1967 implementation slot (the v1 implementation: the ROLLBACK TARGET) and whether its code is the v1
-//   baseline of this repository, and writes it to SNAPSHOT_FILE (default
+//   baseline of this repository, the raw v2 slots 22-26 (eth_getStorageAt: the words themselves, and the
+//   slot-23/24 entries of every watcher and slot-26 entries of every project; v1 has no views for them) and
+//   whether the proxy answers the v2 views (meta.registryVersion), and writes it to SNAPSHOT_FILE (default
 //   registry-snapshot-<chainId>-<block>.json, git-ignored). Keep that file with the upgrade record.
 // - verify: re-reads the same values at the pinned block, replays the registry events logged since the
-//   snapshot block onto the snapshot (the expected state), checking each event against the state it applies to,
+//   snapshot block onto the snapshot (the expected state; the v2-only state starts from the raw slots, and
+//   events before the Upgraded follow v1 or v2 rules per meta.registryVersion, so a v2 -> v2.x upgrade and a
+//   re-upgrade after a rollback verify too), checking each event against the state it applies to,
 //   and compares every recorded field. An event that does not fit the expected state fails the run. Not compared:
 //   attester rights of non-probe addresses, resolvers other than the snapshot's, attestation storage that no event
 //   of the window wrote (apart from KNOWN_ATTESTATION), and who sent each transaction (see replayEvents in
 //   registry-snapshot-lib.ts). Then the v2 checks: implementation changed, exactly one
 //   Upgraded (to it) and no Initialized since the snapshot, the resolver authorized at the upgrade block,
-//   pending admin / pending watcher owners / suspensions as the v2 events say (0x0 / false otherwise), new
+//   pending admin / pending watcher owners / suspensions / pending project transfers as the snapshot's raw slots
+//   plus the v2 events say, new
 //   views answer, getProjectContext matches getProject, replacement links / period starts / periods / v2 records
 //   (and their absence) match the window's EnergyAttested and EnergyReplaced events, new implementation code = contracts/EnergyRegistry.sol
 //   of the checked-out commit, optional NEW_IMPLEMENTATION and KNOWN_ATTESTATION.
@@ -45,6 +52,7 @@ import { NETWORK_BY_CHAIN_ID, parseKnownAttestation, remoteChainId } from "./dry
 import {
   EXIT,
   classifyImplementation,
+  readBlock,
   DEFAULTS,
   attesterAddedTopics,
   attesterAddresses,
@@ -86,10 +94,16 @@ async function main(): Promise<number> {
     throw new UsageError((error as Error).message);
   }
   const chainId = await remoteChainId(rpcUrl, undefined, "RPC_URL");
+  let blockRule = "";
   const pinnedBlock = async () => {
     const latest = await provider.getBlockNumber();
-    if (latest < confirmations) throw new UsageError(`CONFIRMATIONS=${confirmations} exceeds the chain height ${latest}.`);
-    return latest - confirmations;
+    try {
+      const { block, pinned } = readBlock(latest, confirmations, env("BLOCK"));
+      blockRule = pinned ? `BLOCK pinned; latest ${latest}` : `latest - ${confirmations} confirmations`;
+      return block;
+    } catch (error) {
+      throw new UsageError((error as Error).message);
+    }
   };
   const provider = new JsonRpcProvider(rpcUrl, Number(chainId), { staticNetwork: true });
   const abi = JSON.parse(readFileSync("abi/EnergyRegistry.json", "utf8")) as InterfaceAbi;
@@ -124,8 +138,20 @@ async function main(): Promise<number> {
     const kind = await implementationKind(provider, snapshot.meta.implementation);
     const file = env("SNAPSHOT_FILE") ?? `registry-snapshot-${chainId}-${block}.json`;
     writeFileSync(file, JSON.stringify({ ...snapshot, meta: { ...snapshot.meta, implementationCode: kind } }, null, 2) + "\n");
-    console.log(`Chain ${chainId}, block ${block} (latest - ${confirmations} confirmations), proxy ${snapshot.meta.proxy}`);
+    console.log(`Chain ${chainId}, block ${block} (${blockRule}), proxy ${snapshot.meta.proxy}`);
     console.log(`Implementation (EIP-1967 slot) = ROLLBACK TARGET: ${snapshot.meta.implementation} — code: ${kind}`);
+    console.log(`Registry version (answers the v2 views): ${snapshot.meta.registryVersion}`);
+    const raw = snapshot.storage!;
+    const rawSet = [
+      ...Object.keys(raw.suspended).map((w) => `watcher ${w} suspended (slot 23)`),
+      ...Object.entries(raw.pendingWatcherOwner).map(([w, a]) => `watcher ${w} pending owner ${a} (slot 24)`),
+      ...(raw.pendingEnergyTypeAdmin !== "0x0000000000000000000000000000000000000000" ? [`pending energy type admin ${raw.pendingEnergyTypeAdmin} (slot 25)`] : []),
+      ...Object.entries(raw.pendingProjectTransfer).map(([p, t]) => `project ${p} pending transfer ${t.fromWatcherId} -> ${t.toWatcherId} by ${t.proposer} (slot 26)`),
+    ];
+    console.log(`Raw v2 slots 23-26 set: ${rawSet.length ? rawSet.join("; ") : "none"}`);
+    if (rawSet.length && snapshot.meta.registryVersion === "v1") {
+      console.log("WARNING: v1 proxy with v2 slots set (left by an earlier v2 period): they apply again after a re-upgrade; see docs/UPGRADE-v2.md section 5.");
+    }
     console.log(`Watchers ${BigInt(snapshot.values.nextWatcherId as string) - 1n}, projects ${BigInt(snapshot.values.nextProjectId as string) - 1n}`);
     console.log(`Pending registry owner: ${snapshot.values.pendingOwner} (0x0 = none; a pending proposal survives the upgrade)`);
     console.log(`Snapshot written to ${file}`);
@@ -151,7 +177,7 @@ async function main(): Promise<number> {
     checks.push([`implementation code is ${V2_LABEL} (found: ${kind})`, kind === V2_LABEL]);
   }
   console.log(
-    `Chain ${chainId}: snapshot block ${before.meta.blockNumber} -> verify block ${block} (latest - ${confirmations}), ` +
+    `Chain ${chainId}: snapshot block ${before.meta.blockNumber} (${before.meta.registryVersion ?? "v1"}) -> verify block ${block} (${blockRule}), ` +
       `${logs.length} registry logs replayed (${replay.applied} applied)`
   );
   for (const mismatch of mismatches) console.log(`  MISMATCH ${mismatch}`);
