@@ -366,13 +366,17 @@ script prints.
    (source path, contract names, NatSpec) therefore cannot cause a mismatch: `none of` means the executable code
    differs (other source or compiler settings). What git shows about the deployed source: the registry source last
    changed in `2912492` (2026-03-31 13:44 UTC) and is unchanged at `e7f77d0`; Polygon and Celo were deployed after it
-   (`deployedAt` 2026-04-01), Amoy before it (2026-03-31 00:23 UTC), so Amoy may run an earlier source and is the most
-   likely to print `none of`. The repository does not record the deploy commits.
+   (`deployedAt` 2026-04-01). Amoy's proxy and `registryImpl` (`deployedAt` 2026-03-31 00:23 UTC) were first recorded
+   in `2912492` itself, the commit that adds UUPS and the proxy deploy to `scripts/deploy.ts`, so Amoy was deployed
+   from the uncommitted working tree that became `2912492`; it may differ from the baseline and is the most likely to
+   print `none of`. The repository does not record the deploy commits.
 
    **If step 1 prints `none of`** (Amoy included), the repository has no tool that names the code; find it by hand:
-   read the implementation's explorer-verified source and compiler settings, or build candidate commits (e.g.
-   `a8be9b3`, `6f4596a`, `2912492`) in a separate checkout and compare their `deployedBytecode` with `eth_getCode` the
-   same way (immutables and metadata zeroed). Continue only once the running source is known and its storage layout
+   the only plausible commit is `2912492` (earlier commits declare `EnergyRegistry is IEnergyRegistry, Ownable2Step`,
+   without UUPS, so they cannot run behind the proxy): build it in a separate checkout and compare its
+   `deployedBytecode` with `eth_getCode` the same way (immutables and metadata zeroed). If it does not match, the
+   uncommitted tree it was deployed from is gone, and the implementation's explorer-verified source and compiler
+   settings are the realistic path. Continue only once the running source is known and its storage layout
    is checked against v2 (as `test/RegistryUpgrade.test.ts` does for the baseline). Whether Celo and Polygon may go
    ahead while Amoy is unresolved is the owner's call. Amoy is a rehearsal network; for Celo and Polygon, their own
    step 1 must report the v1 baseline before their step 5.
@@ -645,7 +649,8 @@ compare).
     in the expected state` inside the check line `every registry event in blocks … applied (…)`.
   - **Step 6, pending proposals (slots 24, 25).** Neutralized by the current holder (watcher owner for slot 24,
     energy type admin for slot 25; the role of registry owner cannot do it for them, although on Polygon and Celo
-    the same EOA currently holds both the registry owner and energy type admin roles), they verify cleanly: the replay
+    the same EOA held both the registry owner and energy type admin roles as of the v1 deployment; confirm
+    on-chain), they verify cleanly: the replay
     expects the current holder as pending. Left alone, they fail as the entry `watcher W pending owner <address>` in
     the same combined line, or as `getPendingEnergyTypeAdmin() = 0x0… (…; found <address>)`. Neutralize them before
     running step 6. If the stale address accepted first, the replay reports `WatcherOwnershipTransferred watcher W to
