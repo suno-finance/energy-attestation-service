@@ -9,9 +9,12 @@ import type { NetworkConnection } from "hardhat/types/network.js";
 import { attest, deployStack, transferProjectV2, upgradeToV2, v1TransferProject } from "./helpers.js";
 import { getStorageLayout, mappingSlot } from "./storageLayout.js";
 import {
+  attestationTopics,
+  attestationUids,
   attesterAddedTopics,
   attesterAddresses,
   classifyImplementation,
+  decodeRecord,
   compareValues,
   intFromEnv,
   mapLimit,
@@ -775,6 +778,122 @@ describe("Registry snapshot / verify (scripts/registry-v2-snapshot.ts)", functio
       expect(result.mismatches).to.deep.equal([]);
       expect(failed(result.checks)).to.deep.equal([]);
       expect(result.after.values["watcher:2"]).to.deep.include({ owner: signers[5].address, projects: ["2", "1"], generated: "605" });
+    });
+
+    describe("slot 22: records derived from the snapshot's event scan (RECORDS_FROM_BLOCK)", function () {
+      const scanned = (provider: Provider, proxy: string, resolver: string, probes: string[] = [], recordsFromBlock = 0) =>
+        provider.getBlockNumber().then((block) => readRegistryState(provider, abi, proxy, [resolver], block, probes, 3, { recordsFromBlock, logChunk: 4 }));
+      const recordWord = (to: bigint, energyWh: bigint) => "0x" + energyWh.toString(16).padStart(48, "0") + to.toString(16).padStart(16, "0");
+      const forgeRecord = async (connection: NetworkConnection, proxy: string, uid: string, word: string) => {
+        const base = BigInt((await getStorageLayout(hre, "EnergyRegistry")).storage.find((x) => x.label === "_attestationRecords")!.slot);
+        await setStorage(connection, proxy, mappingSlot("bytes32", uid, base), word);
+      };
+
+      it("helpers: attestationUids names uid, oldUid and newUid once; decodeRecord splits the packed word", async function () {
+        const { stack, provider, resolver } = await v2Proxy();
+        const pre = (await stack.registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase();
+        const { uid: next } = await attest(stack, stack.attester, 1, 1000, [600n], { refUID: pre });
+        const logs = await registryLogs(provider, stack.proxyAddress, 0, await provider.getBlockNumber(), 5, attestationTopics(iface));
+        expect(attestationUids(iface, logs)).to.deep.equal([pre, next.toLowerCase()]);
+        expect(decodeRecord(recordWord(1060n, 500n))).to.deep.equal({ toTimestamp: "1060", energyWh: "500" });
+        expect(decodeRecord(ZeroHash)).to.deep.equal({ toTimestamp: "0", energyWh: "0" });
+        const snap = await scanned(provider, stack.proxyAddress, resolver);
+        expect(snap.storage!.recordsFromBlock).to.equal(0);
+        expect(snap.storage!.records).to.deep.equal({ [pre]: { toTimestamp: "1060", energyWh: "500" }, [next.toLowerCase()]: { toTimestamp: "1060", energyWh: "600" } });
+      });
+
+      it("re-upgrade: a first-period v2 record replaced in the window verifies with no manual accept (and fails without the scan)", async function () {
+        const { connection, stack, provider, resolver } = await v2Proxy();
+        const { registry, attester, owner } = stack;
+        const pre = (await registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase(); // recorded in the first v2 period
+        const { uid: kept } = await attest(stack, attester, 1, 1060, [70n]); // first v2 period too; stays current
+        const v1 = await (await connection.ethers.getContractFactory("EnergyRegistryV1")).deploy();
+        await registry.connect(owner).upgradeToAndCall(await v1.getAddress(), "0x"); // rollback
+        const withScan = await scanned(provider, stack.proxyAddress, resolver, [attester.address]);
+        const noScan = await readRegistryState(provider, abi, stack.proxyAddress, [resolver], withScan.meta.blockNumber, [attester.address]);
+        expect(withScan.meta.registryVersion).to.equal("v1");
+        expect(withScan.storage!.records![pre]).to.deep.equal({ toTimestamp: "1060", energyWh: "500" });
+        await upgradeToV2(connection, stack);
+        await attest(stack, attester, 1, 1000, [600n], { refUID: pre }); // v2 subtracts the stored 500
+        const known = { projectId: "1", fromTimestamp: "1060", toTimestamp: "1120", uid: kept };
+        const result = await verifyAgainstSnapshot(provider, abi, withScan, await provider.getBlockNumber(), { knownAttestation: known });
+        expect(result.replay.problems).to.deep.equal([]);
+        expect(failed(result.checks)).to.deep.equal([]);
+        const labels = result.checks.map(([label]) => label);
+        expect(labels).to.include.members([
+          "getAttestationRecord(uid) = its slot-22 value at the snapshot for the 2 UID(s) of the snapshot's event scan from block 0 not recorded again in the window (2 with a record, 0 without)",
+          "slot-22 record known from the snapshot for every UID older than the snapshot that the window replaced (0 not derivable)",
+          "KNOWN_ATTESTATION: getAttestationRecord(uid) = its slot-22 value at the snapshot (1120, 70)",
+        ]);
+        // The same window against the snapshot without the scan: the old by-hand case
+        const old = await verifyAgainstSnapshot(provider, abi, noScan, await provider.getBlockNumber());
+        expect(failed(old.checks)).to.deep.equal([
+          `hasAttestationRecord(uid) = false for the 1 UID(s) of the window that v2 never recorded (introduced before the upgrade, or replaced without being introduced after it): ${pre}`,
+        ]);
+      });
+
+      it("v2 -> v2.x: older v2 units replaced before and after the Upgraded are checked against their record", async function () {
+        const { connection, stack, provider, resolver } = await v2Proxy();
+        const { registry, attester } = stack;
+        const { uid: second } = await attest(stack, attester, 1, 1060, [70n]);
+        const before = await scanned(provider, stack.proxyAddress, resolver, [attester.address]);
+        expect(before.meta.registryVersion).to.equal("v2");
+        const pre = (await registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase();
+        await attest(stack, attester, 1, 1000, [600n], { refUID: pre }); // before the Upgraded (v2 rules)
+        await upgradeToV2(connection, stack);
+        await attest(stack, attester, 1, 1060, [80n], { refUID: second }); // after it
+        const result = await verifyNow(provider, before);
+        expect(result.replay.problems).to.deep.equal([]);
+        expect(result.mismatches).to.deep.equal([]);
+        expect(failed(result.checks)).to.deep.equal([]);
+      });
+
+      it("a forged record on a scanned older UID: the replacement's energy and the record check both fail", async function () {
+        const { connection, stack, provider, resolver } = await v2Proxy();
+        const before = await scanned(provider, stack.proxyAddress, resolver);
+        const pre = (await stack.registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase();
+        await forgeRecord(connection, stack.proxyAddress, pre, recordWord(1060n, 1n)); // 500 -> 1, no event
+        await upgradeToV2(connection, stack);
+        await attest(stack, stack.attester, 1, 1000, [600n], { refUID: pre }); // subtracts the forged 1
+        const result = await verifyNow(provider, before);
+        expect(result.replay.problems.join("\n")).to.match(/EnergyReplaced of 0x[0-9a-f]{64} subtracts 1 Wh but its slot-22 record at the snapshot holds 500 Wh/);
+        expect(failed(result.checks).join("\n")).to.match(/getAttestationRecord\(uid\) = its slot-22 value at the snapshot .*: 0x[0-9a-f]{64} = \(1060, 1\), snapshot slot 22 \(1060, 500\)/);
+      });
+
+      it("a forged record on a scanned v1 unit that no event touches fails", async function () {
+        const { connection, stack, provider } = await v1WithActivity();
+        const before = await scanned(provider, stack.proxyAddress, await stack.resolver.getAddress());
+        const uid = Object.keys(before.storage!.records!)[0];
+        expect(before.storage!.records![uid]).to.deep.equal({ toTimestamp: "0", energyWh: "0" });
+        await upgradeToV2(connection, stack);
+        await forgeRecord(connection, stack.proxyAddress, uid, recordWord(1060n, 7n));
+        const result = await verifyNow(provider, before);
+        expect(failed(result.checks)).to.have.length(1);
+        expect(failed(result.checks)[0]).to.match(/^getAttestationRecord\(uid\) = its slot-22 value at the snapshot for the 1 UID\(s\) .*\(0 with a record, 1 without\): 0x[0-9a-f]{64} = \(1060, 7\)/);
+      });
+
+      it("a replaced UID outside the scan is reported as not derivable", async function () {
+        const { connection, stack, provider, resolver } = await v2Proxy();
+        const from = (await provider.getBlockNumber()) + 1; // after the attestation that introduced the UID
+        await stack.registry.connect(stack.watcherOwner).setProjectMetadataURI(1, "ipfs://x");
+        const before = await scanned(provider, stack.proxyAddress, resolver, [], from);
+        expect(before.storage!.records).to.deep.equal({});
+        const pre = (await stack.registry.getAttestedPeriodStartUID(1, 1000)).toLowerCase();
+        await attest(stack, stack.attester, 1, 1000, [600n], { refUID: pre });
+        await upgradeToV2(connection, stack);
+        const result = await verifyNow(provider, before);
+        expect(failed(result.checks)).to.include(
+          `slot-22 record known from the snapshot for every UID older than the snapshot that the window replaced (1 not derivable, outside the snapshot's event scan from block ${from}: introduced before it, check their record by hand (docs/UPGRADE-v2.md section 5): ${pre})`
+        );
+      });
+
+      it("RECORDS_FROM_BLOCK after the snapshot block is refused", async function () {
+        const { stack, provider, resolver } = await v2Proxy();
+        const block = await provider.getBlockNumber();
+        let error = "";
+        await readRegistryState(provider, abi, stack.proxyAddress, [resolver], block - 1, [], 3, { recordsFromBlock: block }).catch((e: Error) => (error = e.message));
+        expect(error).to.match(/RECORDS_FROM_BLOCK \d+ is after the snapshot block \d+/);
+      });
     });
 
     it("v2 -> v2.x: an event that breaks a v2 rule before the Upgraded is caught (suspended watcher in the snapshot)", async function () {

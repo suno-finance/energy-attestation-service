@@ -361,7 +361,7 @@ working directory fills `process.env` (variables already set in the shell win). 
 and 6: `PRIVATE_KEY_*` from `.env` end up in the environment, but nothing reads them without `--network`; and a
 leftover `REGISTRY_ADDRESS`, `RESOLVER_ADDRESS`, `EAS_ADDRESS` or `SCHEMA_UID` in `.env` (for example from Amoy)
 silently overrides the `deployment-addresses.json` defaults on another chain, and so does any other variable these
-scripts read (`NEW_IMPLEMENTATION`, `SNAPSHOT_FILE`, `KNOWN_ATTESTATION`, `PROBE_ADDRESSES`, `PROBE_FROM_BLOCK`,
+scripts read (`NEW_IMPLEMENTATION`, `SNAPSHOT_FILE`, `KNOWN_ATTESTATION`, `PROBE_ADDRESSES`, `PROBE_FROM_BLOCK`, `RECORDS_FROM_BLOCK`,
 `MODE`, `BLOCK`, `CONFIRMATIONS`, `LOG_CHUNK`, `CONCURRENCY`, `MAX_IDS`, `FORK_URL`, `RPC_URL`). The scripts must run from the
 repository root (they read `abi/` and `deployment-addresses.json` relative to it), which is where `.env` lives: move
 `.env` aside for these steps, or set every variable explicitly in the shell, and check the proxy and chain id each
@@ -438,11 +438,22 @@ script prints.
    usage, configuration or RPC error. Pass the known attesters as `PROBE_ADDRESSES=0xA,0xB`, or set
    `PROBE_FROM_BLOCK=<proxy deployment block>` to derive the probes from every `AttesterAdded` /
    `WatcherAttesterAdded` event from that block up to the snapshot block (merged with `PROBE_ADDRESSES`; it scans
-   logs in `LOG_CHUNK` blocks). Keep the file with the [upgrade record](#upgrade-record). Its shape:
+   logs in `LOG_CHUNK` blocks). <a id="records-scan"></a>**Slot 22 (per-UID records).** Slot 22 is keyed by UID and
+   cannot be enumerated, so the snapshot derives the UIDs from the events: with `RECORDS_FROM_BLOCK=<proxy deployment
+   block>` (default: `PROBE_FROM_BLOCK` when that is set) it scans every `EnergyAttested` (`uid`) and `EnergyReplaced`
+   (`oldUid`, `newUid`) log of the proxy from that block to the snapshot block and reads slot 22 raw for each UID at
+   the snapshot block (`eth_getStorageAt`, so it also works on a v1 proxy, which has no record view), and prints
+   `Slot 22 (RECORDS_FROM_BLOCK=…): N UID(s) named by EnergyAttested / EnergyReplaced, M with a v2 record`. Without
+   it the script prints a `WARNING`. On a first upgrade (a v1 proxy that never ran v2) the scan is optional; on a v2
+   proxy (v2 → v2.x) and on a rolled-back proxy before a re-upgrade (section 5) take it, from the proxy's deployment
+   block. It reads one storage word per UID (`CONCURRENCY` in parallel) at the pinned block, so a large history
+   needs an archive RPC. Keep the file with the [upgrade record](#upgrade-record). Its shape:
    `meta` = `{chainId, blockNumber, proxy, implementation, resolvers[], probes[], takenAt, registryVersion, implementationCode}`,
    `storage` = `{slots: {"22".."26": word}, suspended: {<watcherId>: true}, pendingWatcherOwner: {<watcherId>: address},
-   pendingEnergyTypeAdmin, pendingProjectTransfer: {<projectId>: {toWatcherId, fromWatcherId, proposer}}}` (only set
-   entries; a mapping's own slot word is always zero; slot 22 is keyed by UID and cannot be enumerated) and
+   pendingEnergyTypeAdmin, pendingProjectTransfer: {<projectId>: {toWatcherId, fromWatcherId, proposer}},
+   recordsFromBlock, records: {<uid>: {toTimestamp, energyWh}}}` (only set entries, except `records`, which lists
+   every scanned UID, `"0"` / `"0"` = no record; `recordsFromBlock` and `records` only with the scan; a mapping's own
+   slot word is always zero) and
    `values` = `owner`, `pendingOwner`, `energyTypeAdmin`, `nextWatcherId`, `nextProjectId`, `resolver:<address>`
    (bool), `watcher:<id>` = `{owner, registered, name, projects[], generated, consumed, attesters[]}`,
    `project:<id>` = `{watcherId, registered, energyType, name, generated, consumed, lastTimestamp, metadataURI,
@@ -576,15 +587,26 @@ script prints.
    `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and replacement after the upgrade,
    `hasAttestationRecord(uid)` = false for every UID of the window that v2 never recorded (attested before the
    upgrade, or replaced without being attested after it), and `getReplacementUID(uid)` = `0x0` for every UID
-   attested in the window and not replaced in it. An event that disagrees with the expected state fails the run.
+   attested in the window and not replaced in it. With the step-1 [slot-22 scan](#records-scan) it also checks
+   `getAttestationRecord(uid)` = its slot-22 value at the snapshot for every scanned UID the window did not record
+   again (records are never overwritten or deleted, so any change is a forged slot), and a UID older than the
+   snapshot that the window replaces is checked against that record instead of for absence: under v2 rules a
+   replacement of a recorded UID must end at its recorded `toTimestamp` and subtract its recorded `energyWh`, as the
+   contract does. Such a UID outside the scan (introduced before `RECORDS_FROM_BLOCK`) fails the line
+   `slot-22 record known from the snapshot for every UID older than the snapshot that the window replaced (N not
+   derivable, …: <uid>)`: check those UIDs by hand (`getAttestationRecord` at the snapshot block on an archive RPC).
+   Without the scan a v1 snapshot checks such a UID for absence (right for a first upgrade) and a v2 snapshot cannot
+   tell: that line then passes and lists them as not checked. An event that disagrees with the expected state fails
+   the run.
 
    What it does **not** detect: attester rights of addresses that are not probes (step 1; none by default);
    `isAuthorizedResolver` of resolvers other than those in the snapshot; attestation storage that no event of the
-   window wrote, apart from the optional `KNOWN_ATTESTATION` checks; the project, period and energy of a UID
-   attested before the snapshot (the snapshot has no per-UID values; the contract still requires the replaced UID
-   to be the current one), so the `oldEnergyWh` a replacement of such a UID subtracts is trusted as emitted: a v2
-   record forged on it is caught by the `hasAttestationRecord` check only if it is still there at the verification
-   block; storage at ids at or above `getNextWatcherId()` / `getNextProjectId()` (never read); who sent each transaction (events carry no `msg.sender`, so a forged owner, admin or
+   window wrote and the slot-22 scan did not cover, apart from the optional `KNOWN_ATTESTATION` checks; the project
+   and period of a UID attested before the snapshot (the snapshot has no per-UID values beyond slot 22; the contract
+   still requires the replaced UID to be the current one), so the `oldEnergyWh` a replacement of a v1 unit (no
+   record) subtracts is trusted as emitted, as the contract does; without the scan that holds for every such UID, and
+   a v2 record forged on it is caught by the `hasAttestationRecord` check only on a v1 snapshot and only if it is
+   still there at the verification block; storage at ids at or above `getNextWatcherId()` / `getNextProjectId()` (never read); who sent each transaction (events carry no `msg.sender`, so a forged owner, admin or
    watcher owner that acts and is restored before the verification block is not seen); a forged value that a later
    event overwrites without stating the previous one (metadata URI, resolver authorization, a v1
    `EnergyTypeRegistered` over a registered type). Then it runs the v2 checks of section 4, including that the code at the new implementation address equals
@@ -625,7 +647,9 @@ compare).
   `EnergyReplaced`, `getAttestedPeriodStartUID(p, from)` and `getAttestedPeriodUID(p, from, to)` = the last UID
   the events put there, `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and
   replacement after the upgrade, no record for the window's UIDs v2 never recorded, and no replacement link on the
-  window's UIDs that were not replaced (the dry run checks its own new attestation and replacement in its end-to-end step).
+  window's UIDs that were not replaced (the dry run checks its own new attestation and replacement in its end-to-end step);
+  with the step-1 [slot-22 scan](#records-scan), `getAttestationRecord(uid)` unchanged for every scanned UID and each
+  older UID the window replaced checked against its snapshot record.
 - For project IDs 1–`MAX_IDS`: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
 - New views answer, with the fresh-state values: `isWatcherSuspended(w)` = false, `getPendingWatcherOwner(w)` =
   `0x0` (the dry run checks watcher 1; `MODE=verify` checks every watcher), `getPendingEnergyTypeAdmin()` = `0x0`,
@@ -670,8 +694,8 @@ compare).
   both files from the released commit with the same renames (contract and interface names only; update the commit
   in the header), check at that commit that their runtime code equals the build of `contracts/EnergyRegistry.sol` /
   `contracts/EnergyAttestationResolver.sol` (immutables and metadata masked: `normalizeRuntime` of
-  `scripts/dry-run-lib.ts`, as step 1 compares), run `npx hardhat test test/RegistryUpgradeV2x.test.ts`, and commit them with the last network's
-  [upgrade record](#upgrade-record). If the contracts change before the `registry-v2.0.0` tag, refresh from the
+  `scripts/dry-run-lib.ts`, as step 1 compares), run `npx hardhat test test/RegistryUpgradeV2x.test.ts`, and
+  commit them with the last network's [upgrade record](#upgrade-record). If the contracts change before the `registry-v2.0.0` tag, refresh from the
   tagged commit. Never edit the fixtures by hand otherwise.
 - **What the tools support for a fix-forward (v2 → v2.x).** The storage check is the
   [v2.x storage baseline](#v2x-storage-baseline) above (`test/RegistryUpgradeV2x.test.ts`); the v1 → v2 one stays in
@@ -682,9 +706,11 @@ compare).
   suspensions and proposals start from the snapshot's raw slots, and the code check expects
   `contracts/EnergyRegistry.sol` of the checked-out commit (v2.x). Differences from a first upgrade: step 1's
   `meta.implementationCode` prints `v2 release (…)` for the running v2 once the tree holds v2.x (`none of` means the
-  proxy runs neither: compare its address with the `registryImpl` of the previous upgrade record); a UID replaced in the window but attested before the
-  snapshot is not checked for the absence of a record (it may be a v2 unit); `KNOWN_ATTESTATION` checks only
-  `getAttestedPeriodUID` (its unit may have a record). The dry run does not support v2 → v2.x: its "known v1
+  proxy runs neither: compare its address with the `registryImpl` of the previous upgrade record); take step 1 with
+  the [slot-22 scan](#records-scan): a UID replaced in the window but attested before the snapshot is then checked
+  against its snapshot record (a v2 unit: period end and subtracted energy; a v1 unit: still no record), and
+  `KNOWN_ATTESTATION` against its exact record. Without the scan such a UID cannot be told apart (listed as not
+  checked in the `… not derivable` line, which passes) and `KNOWN_ATTESTATION` checks only `getAttestedPeriodUID`. The dry run does not support v2 → v2.x: its "known v1
   attestation" on a proxy that already runs v2 gets a record, so `hasAttestationRecord(uid) = false` fails; rely on
   step 6 there.
 - Never upgrade to an implementation whose storage layout was not checked against v2
@@ -735,13 +761,18 @@ compare).
     if its slot 24 is set, `[FAIL] getPendingEnergyTypeAdmin() = 0x0` if slot 25 is set; the script then exits 1.
     Neutralizing happens on the real chain after step 5, so these stay in the dry run; accept exactly those lines for
     exactly the slots the step-1 snapshot lists.
-  - **Records from the first v2 period (slot 22).** Such a UID keeps its record, and slot 22 cannot be enumerated.
-    If the re-upgrade window replaces one that is still current, the replay expects no record for that `oldUid` (it
-    was not introduced after the upgrade), so the line `hasAttestationRecord(uid) = false for the N UID(s) of the
-    window that v2 never recorded …: <uid>` lists it: accept exactly those UIDs, the ones you can show were recorded
-    in the first v2 period (their `EnergyAttested` / `EnergyReplaced` came after the first `Upgraded` to v2 and before
-    the rollback). For the same reason use a v1-era attestation as `KNOWN_ATTESTATION`: one recorded in the first v2
-    period fails `hasAttestationRecord(uid) = false`.
+  - **Records from the first v2 period (slot 22).** Such a UID keeps its record. Take the step-1 snapshot with the
+    [slot-22 scan](#records-scan) (`RECORDS_FROM_BLOCK` = the proxy's deployment block): it records slot 22 of every
+    UID the events ever named, so step 6 checks a first-period UID that the re-upgrade window replaces against its
+    record (nothing to accept by hand), checks that every scanned record is unchanged, and checks a
+    `KNOWN_ATTESTATION` from the scan against its exact record (v1-era or first-period alike). What can remain: a
+    replaced UID introduced before `RECORDS_FROM_BLOCK` fails the `… (N not derivable, …: <uid>)` line; read its
+    `getAttestationRecord` at the snapshot block on an archive RPC (or slot `keccak256(abi.encode(uid, uint256 22))`
+    with `eth_getStorageAt`, `energyWh` in the high 24 bytes, `toTimestamp` in the low 8) and compare it with the
+    replacement's `oldEnergyWh` and period end. Without the scan the old behavior applies: such a UID is listed by
+    `hasAttestationRecord(uid) = false for the N UID(s) of the window that v2 never recorded …: <uid>`, and a
+    first-period `KNOWN_ATTESTATION` fails `hasAttestationRecord(uid) = false (v1 unit)`; rerunning step 1 is
+    impossible after step 5, so take the scan.
 
 ## 6. Development dependency
 

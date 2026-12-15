@@ -9,7 +9,8 @@
 // of records and links where the events put none) is read back. Coverage is
 // limited to what the snapshot records: attester rights only for the probe addresses (none by default),
 // isAuthorizedResolver only for the snapshot's resolvers, and attestation storage only where an event of the window
-// wrote it (plus the optional KNOWN_ATTESTATION checks); ids at or above the next watcher / project id are never
+// wrote it, plus the slot-22 records of the UIDs the snapshot's event scan named (RECORDS_FROM_BLOCK) and the
+// optional KNOWN_ATTESTATION checks; ids at or above the next watcher / project id are never
 // read. replayEvents lists what an event check cannot see.
 import { AbiCoder, Contract, Interface, ZeroAddress, ZeroHash, getAddress, keccak256, type ContractRunner, type InterfaceAbi, type Log, type Provider } from "ethers";
 import { normalizeRuntime, sameBytes32 } from "./dry-run-lib.js";
@@ -56,6 +57,63 @@ export interface RawV2Storage {
   pendingEnergyTypeAdmin: string;
   /** Slot 26 entries per project id with a non-zero toWatcherId. */
   pendingProjectTransfer: Record<string, PendingTransfer>;
+  /**
+   * First block of the slot-22 scan (RECORDS_FROM_BLOCK): `records` covers every UID named by an EnergyAttested
+   * (uid) or EnergyReplaced (oldUid, newUid) log of the proxy from this block to the snapshot block. Absent when no
+   * scan was taken (and in older snapshot files).
+   */
+  recordsFromBlock?: number;
+  /** Slot 22 per scanned UID (lower-case), read raw at the snapshot block; "0" / "0" = no record (a v1 unit). */
+  records?: Record<string, AttestationRecordValue>;
+}
+
+/** A slot-22 entry: (toTimestamp, energyWh) as decimal strings; toTimestamp "0" = no record. */
+export interface AttestationRecordValue {
+  toTimestamp: string;
+  energyWh: string;
+}
+
+/** Slot of `_attestationRecords[uid]` (slot 22, keyed by bytes32). */
+export const recordSlot = (uid: string): string => keccak256(AbiCoder.defaultAbiCoder().encode(["bytes32", "uint256"], [uid, V2_SLOTS.ATTESTATION_RECORDS]));
+
+/** Decodes a slot-22 word: energyWh (uint192) in the high bytes, toTimestamp (uint64) in the low 8 bytes. */
+export function decodeRecord(word: string): AttestationRecordValue {
+  const v = BigInt(word);
+  return { toTimestamp: (v & 0xffffffffffffffffn).toString(), energyWh: (v >> 64n).toString() };
+}
+
+/** Reads slot 22 raw for each UID at `blockNumber` (works on a v1 proxy too, which has no record views). */
+export async function readRecordsRaw(
+  provider: Provider,
+  proxy: string,
+  uids: string[],
+  blockNumber: number,
+  concurrency: number = DEFAULTS.CONCURRENCY
+): Promise<Record<string, AttestationRecordValue>> {
+  const values = await mapLimit(
+    uids.map((uid) => async () => decodeRecord(await provider.getStorage(proxy, recordSlot(uid), blockNumber))),
+    concurrency
+  );
+  return Object.fromEntries(uids.map((uid, i) => [uid.toLowerCase(), values[i]]));
+}
+
+/** topics[0] filter for the events that name attestation UIDs. */
+export function attestationTopics(iface: Interface): Array<string[]> {
+  return [[iface.getEvent("EnergyAttested")!.topicHash, iface.getEvent("EnergyReplaced")!.topicHash]];
+}
+
+/** Every UID named by EnergyAttested (uid) or EnergyReplaced (oldUid, newUid) in these logs: lower-case, unique, first-seen order. */
+export function attestationUids(iface: Interface, logs: Log[]): string[] {
+  const found = new Set<string>();
+  for (const log of [...logs].sort(byLogPosition)) {
+    const parsed = iface.parseLog(log);
+    if (parsed?.name === "EnergyAttested") found.add(parsed.args.uid.toLowerCase());
+    if (parsed?.name === "EnergyReplaced") {
+      found.add(parsed.args.oldUid.toLowerCase());
+      found.add(parsed.args.newUid.toLowerCase());
+    }
+  }
+  return [...found];
 }
 
 /**
@@ -159,7 +217,8 @@ export async function readRegistryState(
   resolvers: string[],
   blockNumber: number,
   probes: string[] = [],
-  concurrency: number = DEFAULTS.CONCURRENCY
+  concurrency: number = DEFAULTS.CONCURRENCY,
+  opts: { recordsFromBlock?: number; logChunk?: number } = {}
 ): Promise<Snapshot> {
   probes = uniqueAddresses(probes); // a repeated probe would get two entries, of which the replay updates one
   const registry = new Contract(proxy, abi, provider as ContractRunner);
@@ -221,6 +280,13 @@ export async function readRegistryState(
   for (const [key, value] of await mapLimit(tasks, concurrency)) values[key] = value;
 
   const storage = await readRawV2Storage(provider, proxy, blockNumber, nextWatcherId, nextProjectId, concurrency);
+  if (opts.recordsFromBlock !== undefined) {
+    if (opts.recordsFromBlock > blockNumber) throw new Error(`RECORDS_FROM_BLOCK ${opts.recordsFromBlock} is after the snapshot block ${blockNumber}`);
+    const iface = new Interface(abi);
+    const logs = await registryLogs(provider, proxy, opts.recordsFromBlock, blockNumber, opts.logChunk ?? DEFAULTS.LOG_CHUNK, attestationTopics(iface));
+    storage.recordsFromBlock = opts.recordsFromBlock;
+    storage.records = await readRecordsRaw(provider, proxy, attestationUids(iface, logs), blockNumber, concurrency);
+  }
   let registryVersion: "v1" | "v2" = "v2";
   try {
     await call("getPendingEnergyTypeAdmin");
@@ -312,6 +378,19 @@ export interface AttestationExpectations {
   withoutRecord: string[];
   /** UIDs introduced in the window and never replaced in it: getReplacementUID must be 0x0. */
   unreplaced: string[];
+  /**
+   * Every UID of the snapshot's slot-22 scan that the window did not record under v2: getAttestationRecord(uid) must
+   * still be its snapshot value (records are never overwritten or deleted). Empty without a scan.
+   */
+  snapshotRecords: Array<{ uid: string } & AttestationRecordValue>;
+  /**
+   * UIDs older than the snapshot, replaced in the window, whose slot-22 record the snapshot cannot tell: outside its
+   * scan (RECORDS_FROM_BLOCK after the event that introduced them), or no scan on a v2 snapshot. A v1 snapshot
+   * without a scan checks them for absence instead (withoutRecord), as before the scan existed.
+   */
+  underivable: string[];
+  /** RECORDS_FROM_BLOCK of the snapshot (undefined = no scan). */
+  recordsFromBlock?: number;
 }
 
 export interface Replay {
@@ -358,9 +437,12 @@ const byLogPosition = (x: Log, y: Log) => x.blockNumber - y.blockNumber || x.ind
  * watcher owner that acts and is restored before the verification block goes unseen); a forged value that a later
  * event overwrites without stating the previous one (metadata URI, resolver authorization, a v1
  * EnergyTypeRegistered over a registered type, attester rights of non-probe addresses); the occupant, project,
- * period and energy of a UID older than the snapshot, beyond what the contract itself enforces on replacement: the
- * oldEnergyWh a replacement of such a UID subtracts is trusted as emitted (a v2 record forged on it is caught by the
- * hasAttestationRecord absence check only if it is still there at the verification block).
+ * period and energy of a UID older than the snapshot, beyond what the contract itself enforces on replacement. With
+ * the snapshot's slot-22 scan (storage.records), a v2 replacement of such a UID must end at its recorded toTimestamp
+ * and subtract its recorded energy, and its record must still be there (snapshotRecords); a v1 unit (no record) is
+ * trusted as emitted, as the contract does. Without a scan its oldEnergyWh is trusted as emitted, and on a v1
+ * snapshot a v2 record forged on it is caught by the hasAttestationRecord absence check only if it is still there at
+ * the verification block.
  */
 export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): Replay {
   const expected = JSON.parse(JSON.stringify(before.values)) as Record<string, unknown>;
@@ -398,7 +480,18 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
   const introduced = new Map<string, { projectId: string; from: string; to: string; energyWh: bigint }>();
   const replacedBy = new Map<string, string>(); // every oldUid replaced in the window -> its newUid
   const v2Introduced = new Set<string>(); // UIDs introduced after the upgrade (they carry a v2 record)
-  const attestations: AttestationExpectations = { replacements: [], periodStarts: {}, records: [], withoutRecord: [], unreplaced: [] };
+  const attestations: AttestationExpectations = {
+    replacements: [],
+    periodStarts: {},
+    records: [],
+    withoutRecord: [],
+    unreplaced: [],
+    snapshotRecords: [],
+    underivable: [],
+    recordsFromBlock: seed?.recordsFromBlock,
+  };
+  // Slot 22 at the snapshot for the UIDs its event scan named (undefined: no scan).
+  const snapshotRecords = seed?.records;
   let upgraded = false;
   /** v2 rules apply: the snapshot proxy already ran v2, or it was upgraded after the snapshot. */
   const v2Rules = () => snapshotIsV2 || upgraded;
@@ -691,6 +784,15 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
             `${at}: EnergyReplaced of ${a.oldUid} for project ${projectId} [${from}, ${to}) but it was attested for project ${known.projectId} [${known.from}, ${known.to})`
           );
           expect(known.energyWh === BigInt(a.oldEnergyWh), `${at}: EnergyReplaced of ${a.oldUid} subtracts ${a.oldEnergyWh} Wh but that attestation recorded ${known.energyWh} Wh`);
+        } else if (snapshotRecords) {
+          // Older than the snapshot: its slot-22 record at the snapshot (from the scan) decides what v2 enforces.
+          const rec = snapshotRecords[oldUid];
+          if (rec === undefined) {
+            if (!attestations.underivable.includes(oldUid)) attestations.underivable.push(oldUid);
+          } else if (rec.toTimestamp !== "0" && v2Rules()) {
+            expect(rec.toTimestamp === to, `${at}: EnergyReplaced of ${a.oldUid} for period end ${to} but its slot-22 record at the snapshot ends at ${rec.toTimestamp}`);
+            expect(rec.energyWh === BigInt(a.oldEnergyWh).toString(), `${at}: EnergyReplaced of ${a.oldUid} subtracts ${a.oldEnergyWh} Wh but its slot-22 record at the snapshot holds ${rec.energyWh} Wh`);
+          }
         }
         moveTotal(p, BigInt(p.energyType), BigInt(a.newEnergyWh) - BigInt(a.oldEnergyWh), at);
         replacedBy.set(oldUid, a.newUid.toLowerCase());
@@ -703,10 +805,14 @@ export function replayEvents(iface: Interface, before: Snapshot, logs: Log[]): R
         problems.push(`${at}: event ${parsed.name} is not handled by the replay`);
     }
   }
-  // A UID replaced in the window but older than the snapshot has a record only if v2 recorded it, which a v2
-  // snapshot cannot tell: it is checked for absence only when the snapshot proxy ran v1.
-  const olderReplaced = snapshotIsV2 ? [] : [...replacedBy.keys()];
-  attestations.withoutRecord = [...new Set([...introduced.keys(), ...olderReplaced])].filter((uid) => !v2Introduced.has(uid));
+  // A UID replaced in the window but older than the snapshot has a record only if v2 recorded it. With a slot-22 scan
+  // the snapshot says which (snapshotRecords below; outside the scan: underivable). Without one, only a v1 snapshot
+  // checks it, for absence (right for a first upgrade; a re-upgrade needs the scan); a v2 snapshot cannot tell.
+  const older = [...replacedBy.keys()].filter((uid) => !introduced.has(uid));
+  const olderReplaced = snapshotRecords || snapshotIsV2 ? [] : older;
+  if (!snapshotRecords && snapshotIsV2) attestations.underivable = older;
+  attestations.withoutRecord = [...new Set([...introduced.keys(), ...olderReplaced])].filter((uid) => !v2Introduced.has(uid) && !snapshotRecords?.[uid]);
+  for (const [uid, rec] of Object.entries(snapshotRecords ?? {})) if (!v2Introduced.has(uid)) attestations.snapshotRecords.push({ uid, ...rec });
   attestations.unreplaced = [...introduced.keys()].filter((uid) => !replacedBy.has(uid));
   return { expected, v2, attestations, upgrades, initialized, problems, applied };
 }
@@ -776,7 +882,7 @@ export async function v2Checks(
   before: Snapshot,
   after: Snapshot,
   replay: Replay,
-  opts: { newImplementation?: string; knownAttestation?: { projectId: string; fromTimestamp: string; toTimestamp: string; uid: string } }
+  opts: { newImplementation?: string; knownAttestation?: { projectId: string; fromTimestamp: string; toTimestamp: string; uid: string }; concurrency?: number }
 ): Promise<Array<[string, boolean]>> {
   const registry = new Contract(before.meta.proxy, abi, provider as ContractRunner);
   const call = (fn: string, ...args: unknown[]) => registry.getFunction(fn).staticCall(...args, { blockTag: after.meta.blockNumber });
@@ -814,7 +920,7 @@ async function postUpgradeChecks(
   before: Snapshot,
   after: Snapshot,
   replay: Replay,
-  opts: { knownAttestation?: { projectId: string; fromTimestamp: string; toTimestamp: string; uid: string } },
+  opts: { knownAttestation?: { projectId: string; fromTimestamp: string; toTimestamp: string; uid: string }; concurrency?: number },
   checks: Array<[string, boolean]>,
   upgradeBlock: number
 ): Promise<void> {
@@ -862,7 +968,7 @@ async function postUpgradeChecks(
     transferIssues.length === 0,
   ]);
   // Attestation storage written in the window (v2-only views; also covers UIDs older than the snapshot).
-  const { replacements, periodStarts, records, withoutRecord, unreplaced } = replay.attestations;
+  const { replacements, periodStarts, records, withoutRecord, unreplaced, snapshotRecords, underivable, recordsFromBlock } = replay.attestations;
   const replacementIssues: string[] = [];
   for (const r of replacements) {
     const found = await call("getReplacementUID", r.oldUid);
@@ -906,6 +1012,34 @@ async function postUpgradeChecks(
     `hasAttestationRecord(uid) = false for the ${withoutRecord.length} UID(s) of the window that v2 never recorded (introduced before the upgrade, or replaced without being introduced after it)${presentRecords.length ? ": " + presentRecords.join(", ") : ""}`,
     presentRecords.length === 0,
   ]);
+  if (recordsFromBlock !== undefined) {
+    const changed: string[] = [];
+    const found = await mapLimit(
+      snapshotRecords.map((r) => async () => (await call("getAttestationRecord", r.uid)) as [bigint, bigint]),
+      opts.concurrency ?? DEFAULTS.CONCURRENCY
+    );
+    snapshotRecords.forEach((r, i) => {
+      const [toTimestamp, energyWh] = found[i];
+      if (toTimestamp.toString() !== r.toTimestamp || energyWh.toString() !== r.energyWh) {
+        changed.push(`${r.uid} = (${toTimestamp}, ${energyWh}), snapshot slot 22 (${r.toTimestamp}, ${r.energyWh})`);
+      }
+    });
+    const withRecord = snapshotRecords.filter((r) => r.toTimestamp !== "0").length;
+    checks.push([
+      `getAttestationRecord(uid) = its slot-22 value at the snapshot for the ${snapshotRecords.length} UID(s) of the snapshot's event scan from block ${recordsFromBlock} not recorded again in the window (${withRecord} with a record, ${snapshotRecords.length - withRecord} without)${changed.length ? ": " + changed.join("; ") : ""}`,
+      changed.length === 0,
+    ]);
+  }
+  if (recordsFromBlock !== undefined || underivable.length) {
+    const why = recordsFromBlock !== undefined
+      ? `outside the snapshot's event scan from block ${recordsFromBlock}: introduced before it, check their record by hand (docs/UPGRADE-v2.md section 5)`
+      : "v2 snapshot without a slot-22 scan (RECORDS_FROM_BLOCK unset): not checked";
+    checks.push([
+      `slot-22 record known from the snapshot for every UID older than the snapshot that the window replaced (${underivable.length} not derivable${underivable.length ? ", " + why + ": " + underivable.join(", ") : ""})`,
+      // Without a scan a v2 snapshot never could tell (reported, not failed); with a scan a missing UID is a gap of the scan.
+      underivable.length === 0 || recordsFromBlock === undefined,
+    ]);
+  }
   const linked: string[] = [];
   for (const uid of unreplaced) {
     const found = await call("getReplacementUID", uid);
@@ -921,8 +1055,16 @@ async function postUpgradeChecks(
       `KNOWN_ATTESTATION: getAttestedPeriodUID(${k.projectId}, ${k.fromTimestamp}, ${k.toTimestamp}) = ${k.uid}`,
       sameBytes32(await call("getAttestedPeriodUID", k.projectId, k.fromTimestamp, k.toTimestamp), k.uid),
     ]);
-    // On a v2 snapshot (v2 -> v2.x) the known attestation may be a v2 unit with a record: no absence check.
-    if (before.meta.registryVersion !== "v2") {
+    const rec = before.storage?.records?.[k.uid.toLowerCase()];
+    if (rec) {
+      // In the snapshot's slot-22 scan: its exact record (none for a v1 unit), whatever version the proxy ran.
+      const [toTimestamp, energyWh] = await call("getAttestationRecord", k.uid);
+      checks.push([
+        `KNOWN_ATTESTATION: getAttestationRecord(uid) = its slot-22 value at the snapshot (${rec.toTimestamp}, ${rec.energyWh})`,
+        toTimestamp.toString() === rec.toTimestamp && energyWh.toString() === rec.energyWh,
+      ]);
+    } else if (before.meta.registryVersion !== "v2") {
+      // On a v2 snapshot (v2 -> v2.x) without the scan the known attestation may be a v2 unit with a record: no absence check.
       checks.push(["KNOWN_ATTESTATION: hasAttestationRecord(uid) = false (v1 unit)", (await call("hasAttestationRecord", k.uid)) === false]);
     }
   }
