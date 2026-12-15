@@ -295,8 +295,12 @@ configuration variables only for `--network amoy|celo|polygon`).
    the **current implementation = ROLLBACK TARGET** and whether its code is the v1 baseline of this repository, and the
    pending registry owner (a pending `transferOwnership` proposal survives the upgrade: if it is not intended, cancel it
    first with `transferOwnership(address(0))`, which OpenZeppelin `Ownable2Step` allows, or complete it). `REGISTRY_ADDRESS` / `RESOLVER_ADDRESS` default to `deployment-addresses.json` for the RPC's
-   chain id; optional `PROBE_ADDRESSES=0xA,0xB` also records those addresses' attester rights for every watcher and
-   project (attester sets cannot be enumerated by a view). Keep the file with the upgrade record. Take it shortly
+   chain id. Attester sets cannot be enumerated by a view, so attester rights are recorded, and compared in step 6,
+   **only for probe addresses**, and there are none by default: without probes attester storage is not checked
+   at all (the script prints a `WARNING`). Pass the known attesters as `PROBE_ADDRESSES=0xA,0xB`, or set
+   `PROBE_FROM_BLOCK=<proxy deployment block>` to derive the probes from every `AttesterAdded` /
+   `WatcherAttesterAdded` event from that block up to the snapshot block (merged with `PROBE_ADDRESSES`; it scans
+   logs in `LOG_CHUNK` blocks). Keep the file with the upgrade record. Take it shortly
    before step 5; activity in between is expected and handled in step 6.
 
    Every read is pinned to that block and runs `CONCURRENCY` calls in parallel (default 8). A full node keeps the
@@ -367,15 +371,27 @@ configuration variables only for `--network amoy|celo|polygon`).
    ```
 
    It re-reads every snapshot value at the pinned block (latest − `CONFIRMATIONS`) and reads every proxy log after
-   the snapshot block up to it (`LOG_CHUNK` blocks per `eth_getLogs`, default 2000, integer ≥ 1). It **replays**
-   those events onto the snapshot exactly as the contract applies them (e.g. `EnergyAttested` adds `energyWh` to
-   the project's and its watcher's total and sets the chain tip; `ProjectTransferred` moves the totals, swap-and-pops
-   the source list and pushes onto the target list; `*TransferStarted` and suspension events change no v1 view)
-   and compares the result with what it read, **field by field, nothing skipped**: activity in between is
-   expected, but every value must be exactly what the snapshot plus the events produce, so a storage change
-   without its event fails. An event the replay cannot apply fails the run. Then it runs the v2 checks of
-   section 4. Exit codes: **0** = pass, **1** = a check failed (each line is printed `[ok]` / `[FAIL]`),
-   **2** = usage, configuration or RPC error (nothing was verified; fix and rerun). Finally, the next regular
+   the snapshot block up to it (`LOG_CHUNK` blocks per `eth_getLogs`, default 2000, integer ≥ 1), sorted by
+   `(blockNumber, logIndex)`. It **replays** those events onto the snapshot values into an expected state (e.g.
+   `EnergyAttested` adds `energyWh` to the project's and its watcher's total and sets the chain tip;
+   `ProjectTransferred` moves the totals, swap-and-pops the source list and pushes onto the target list) and checks
+   **each event against the expected state it applies to**: the event's previous / from / current fields and the
+   contract's precondition (e.g. `ProjectTransferred` must leave the project's expected watcher,
+   `WatcherOwnershipTransferred.previousOwner` must be the expected owner and, after the upgrade, `newOwner` the
+   expected pending owner, an unsuspend needs a suspended watcher, a new id must be the expected next id). Events
+   before the `Upgraded` event follow v1 semantics (one-step watcher-owner and energy-type-admin transfers).
+   It then compares the expected state with what it read: activity in between is expected, but a recorded value
+   must be what the snapshot plus the events produce, so a storage change without its event fails, and so does
+   one hidden by a later legitimate event. An event that disagrees with the expected state fails the run.
+
+   What it does **not** compare: attester rights of addresses that are not probes (step 1; none by default);
+   `isAuthorizedResolver` of resolvers other than those in the snapshot; v2-only storage (per-UID attestation
+   records, period starts, replacement links) apart from the optional `KNOWN_ATTESTATION` checks;
+   `EnergyReplaced.oldEnergyWh` only for UIDs attested inside the window (a UID from before the snapshot has no
+   recorded energy to compare with). Then it runs the v2 checks of section 4; if a v2 view reverts (for example
+   the proxy points at an implementation without them), that is a failed check, not an aborted run. Exit codes:
+   **0** = pass, **1** = a check failed (each line is printed `[ok]` / `[FAIL]`), **2** = usage, configuration or
+   RPC error (nothing was verified; fix and rerun). Finally, the next regular
    attestation through EAS must succeed and `getAttestationRecord(newUid)` must return its values.
 
 If step 6 fails, compare the failing values with the snapshot and decide between a fix-forward upgrade and the
@@ -386,7 +402,8 @@ rollback of section 5. The rollback target is `meta.implementation` of the step-
 The dry-run script runs these checks on the fork (the last item as its end-to-end step). On the real chain
 `scripts/registry-v2-snapshot.ts` (`MODE=verify`, section 3 step 6) runs all of them except the last one, which is
 the next regular attestation; "unchanged" there means equal to the step-1 snapshot with the registry events logged
-after it replayed onto it.
+after it replayed onto it, each event checked against that expected state (step 6 lists what it does not
+compare).
 
 - `eth_getStorageAt(proxy, 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)` = new implementation,
   and exactly one `Upgraded` event was logged by the proxy after the snapshot, announcing that implementation (an

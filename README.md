@@ -1648,7 +1648,7 @@ The suite prints its own count (`npm test` / `npx hardhat test`); it covers:
 - v1 → v2 upgrade of a populated proxy: every view unchanged, legacy duplicate/replacement/lookup behavior, storage-layout diff, OpenZeppelin `validateUpgrade`
 - Gas snapshot of v1 vs v2 through the real EAS contracts (`test/Gas.test.ts`)
 - Upgrade dry-run helpers: remote chain id over a mock JSON-RPC server (redirects refused), address lookup and empty overrides, `KNOWN_ATTESTATION` parsing, `MAX_IDS` (`test/DryRunLib.test.ts`)
-- Read-only snapshot / verify of a v1 proxy around the upgrade: event replay per event type, activity of every kind before and after the upgrade, writes without events, missing or repeated upgrades, `Initialized`, resolver authorization at the upgrade block (`test/RegistrySnapshot.test.ts`); implementation deploy path and guards (`test/DeployImplLib.test.ts`); generated ABI and `docs/ABI.md` drift (`test/AbiExport.test.ts`)
+- Read-only snapshot / verify of a v1 proxy around the upgrade: event replay per event type, each event checked against the expected state (forged slots hidden by a later legitimate event fail), probe derivation from attester events, activity of every kind before and after the upgrade, writes without events, missing or repeated upgrades, `Initialized`, resolver authorization at the upgrade block (`test/RegistrySnapshot.test.ts`); implementation deploy path and guards (`test/DeployImplLib.test.ts`); generated ABI and `docs/ABI.md` drift (`test/AbiExport.test.ts`)
 
 ---
 
@@ -1667,7 +1667,7 @@ Quick lookup of available deployment and interaction scripts.
 | `scripts/seed.ts`            | Testnet demo data: one watcher, two projects, 10 days of hourly readings   |
 | `scripts/upgrade-registry-dry-run.ts` | Print the registry v2 `upgradeToAndCall` calldata and simulate it on a fork: post-upgrade checks plus an end-to-end attestation and replacement through EAS (no keys, nothing broadcast) |
 | `scripts/deploy-registry-v2-impl.ts` | Deploy the registry v2 implementation only (`npm run deploy:registry-v2-impl:<network>`); checks chain id and a clean tree (`ALLOW_DIRTY=1` on Amoy only), prints commit, address and verify command; both `PRIVATE_KEY_*` variables must resolve |
-| `scripts/registry-v2-snapshot.ts` | Read-only, no key: `MODE=snapshot` records the pre-upgrade state and rollback target, `MODE=verify` replays the registry events since the snapshot and compares every field after the upgrade (exit 0 pass / 1 fail / 2 error) |
+| `scripts/registry-v2-snapshot.ts` | Read-only, no key: `MODE=snapshot` records the pre-upgrade state and rollback target, `MODE=verify` replays the registry events since the snapshot, checks each against the expected state and compares the recorded fields after the upgrade (attester rights only for probe addresses; see docs/UPGRADE-v2.md step 6) (exit 0 pass / 1 fail / 2 error) |
 | `scripts/export-abi.ts` | Regenerate `abi/*.json` and `docs/ABI.md` (`npm run export-abi`) |
 
 
