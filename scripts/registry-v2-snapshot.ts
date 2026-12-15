@@ -2,9 +2,9 @@
 // (docs/UPGRADE-v2.md §3 steps 1 and 6, and §4). No signer, no private key: it only reads through RPC_URL.
 //
 //   MODE=snapshot RPC_URL=<rpc> [REGISTRY_ADDRESS=0x...] [RESOLVER_ADDRESS=0x...] [SNAPSHOT_FILE=path] \
-//     [PROBE_ADDRESSES=0xA,0xB] [PROBE_FROM_BLOCK=<proxy deployment block>] \
+//     [PROBE_ADDRESSES=0xA,0xB] [PROBE_FROM_BLOCK=<proxy deployment block>] [BLOCK=<n>] \
 //     npx hardhat run scripts/registry-v2-snapshot.ts
-//   MODE=verify   RPC_URL=<rpc> SNAPSHOT_FILE=path [NEW_IMPLEMENTATION=0x...] [KNOWN_ATTESTATION=p,from,to,uid] \
+//   MODE=verify   RPC_URL=<rpc> SNAPSHOT_FILE=path [NEW_IMPLEMENTATION=0x...] [KNOWN_ATTESTATION=p,from,to,uid] [BLOCK=<n>] \
 //     npx hardhat run scripts/registry-v2-snapshot.ts
 //
 // - Do not pass --network: the in-process Hardhat network is only used to run the script; every chain read
