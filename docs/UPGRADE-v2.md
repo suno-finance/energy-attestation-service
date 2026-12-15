@@ -376,19 +376,31 @@ configuration variables only for `--network amoy|celo|polygon`).
    `EnergyAttested` adds `energyWh` to the project's and its watcher's total and sets the chain tip;
    `ProjectTransferred` moves the totals, swap-and-pops the source list and pushes onto the target list) and checks
    **each event against the expected state it applies to**: the event's previous / from / current fields and the
-   contract's precondition (e.g. `ProjectTransferred` must leave the project's expected watcher,
-   `WatcherOwnershipTransferred.previousOwner` must be the expected owner and, after the upgrade, `newOwner` the
-   expected pending owner, an unsuspend needs a suspended watcher, a new id must be the expected next id). Events
-   before the `Upgraded` event follow v1 semantics (one-step watcher-owner and energy-type-admin transfers).
-   It then compares the expected state with what it read: activity in between is expected, but a recorded value
-   must be what the snapshot plus the events produce, so a storage change without its event fails, and so does
-   one hidden by a later legitimate event. An event that disagrees with the expected state fails the run.
+   contract's precondition. Checked: the previous registry owner, energy type admin and watcher owner, and after
+   the upgrade the expected pending one on accept; suspension state (suspend needs an active watcher, unsuspend a
+   suspended one; after the upgrade no attestation, project registration or project transfer may touch a suspended
+   watcher, while a replacement may); an attester add or remove flips the probe's right; energy types (removal of
+   a registered type with the same name, v2 registration of an unregistered one, a project registered with a
+   registered type or 0); next ids; registered projects; the chain tip and the project's energy type of an
+   attestation; for a replacement, that `oldUid` was not already replaced in the window and is the UID the window
+   last put at that period start, and, for a UID attested inside the window, the same project and period and the
+   recorded `oldEnergyWh`. Events before the `Upgraded` event follow v1 semantics (one-step watcher-owner and
+   energy-type-admin transfers). It then compares the expected state with what it read: activity in between is
+   expected, but a recorded value must be what the snapshot plus the events produce, so a storage change without
+   its event fails. After the upgrade it also reads back the attestation storage the window's events wrote:
+   `getReplacementUID(oldUid)` = `newUid` for every `EnergyReplaced` (also for UIDs older than the snapshot),
+   `getAttestedPeriodStartUID` = the last UID the events put at each period start they touched, and
+   `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and replacement after the upgrade.
+   An event that disagrees with the expected state fails the run.
 
-   What it does **not** compare: attester rights of addresses that are not probes (step 1; none by default);
-   `isAuthorizedResolver` of resolvers other than those in the snapshot; v2-only storage (per-UID attestation
-   records, period starts, replacement links) apart from the optional `KNOWN_ATTESTATION` checks;
-   `EnergyReplaced.oldEnergyWh` only for UIDs attested inside the window (a UID from before the snapshot has no
-   recorded energy to compare with). Then it runs the v2 checks of section 4; if a v2 view reverts (for example
+   What it does **not** detect: attester rights of addresses that are not probes (step 1; none by default);
+   `isAuthorizedResolver` of resolvers other than those in the snapshot; attestation storage that no event of the
+   window wrote, apart from the optional `KNOWN_ATTESTATION` checks; the project, period and energy of a UID
+   attested before the snapshot (the snapshot has no per-UID values; the contract still requires the replaced UID
+   to be the current one); who sent each transaction (events carry no `msg.sender`, so a forged owner, admin or
+   watcher owner that acts and is restored before the verification block is not seen); a forged value that a later
+   event overwrites without stating the previous one (metadata URI, resolver authorization, a v1
+   `EnergyTypeRegistered` over a registered type). Then it runs the v2 checks of section 4; if a v2 view reverts (for example
    the proxy points at an implementation without them), that is a failed check, not an aborted run. Exit codes:
    **0** = pass, **1** = a check failed (each line is printed `[ok]` / `[FAIL]`), **2** = usage, configuration or
    RPC error (nothing was verified; fix and rerun). Finally, the next regular
@@ -417,6 +429,10 @@ compare).
 - For a known v1 attestation `(projectId, from, to, uid)`: `getAttestedPeriodUID(projectId, from, to)` = `uid`,
   `hasAttestationRecord(uid)` = false (v1 attestations have no record). The dry run uses the attestation it
   created under v1 on the fork, plus `KNOWN_ATTESTATION` when given.
+- `MODE=verify` only, for the attestations of the window: `getReplacementUID(oldUid)` = `newUid` for every
+  `EnergyReplaced`, `getAttestedPeriodStartUID(p, from)` = the last UID the events put there, and
+  `getAttestationRecord(uid)` = `(toTimestamp, energyWh)` of every attestation and replacement after the upgrade
+  (the dry run checks its own new attestation and replacement in its end-to-end step).
 - For project IDs 1–`MAX_IDS`: `getProjectContext(p)` = `(registered, watcherId, energyType)` of `getProject(p)`.
 - New views answer, with the fresh-state values: `isWatcherSuspended(w)` = false, `getPendingWatcherOwner(w)` =
   `0x0` (the dry run checks watcher 1; `MODE=verify` checks every watcher), `getPendingEnergyTypeAdmin()` = `0x0`,
