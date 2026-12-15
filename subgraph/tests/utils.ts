@@ -228,6 +228,7 @@ export function projectTransferred(projectId: i32, fromWatcherId: i32, toWatcher
 export function projectTransferProposed(projectId: i32, fromWatcherId: i32, toWatcherId: i32): void {
   let ev = changetype<ProjectTransferProposed>(mockEvent());
   projectTransferParams(ev, projectId, fromWatcherId, toWatcherId);
+  ev.parameters.push(param("proposer", ethereum.Value.fromAddress(Address.fromString(OWNER))));
   handleProjectTransferProposed(ev);
 }
 

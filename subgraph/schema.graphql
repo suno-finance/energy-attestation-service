@@ -99,6 +99,8 @@ type Project @entity(immutable: false) {
   createdAt: BigInt!
   createdAtBlock: BigInt!
   pendingTransferTo: Watcher       # target of the pending proposeProjectTransfer; null once accepted or cancelled (v2)
+  pendingTransferProposer: Bytes   # source watcher owner who proposed it; the chain rejects the accept (StaleProjectTransfer)
+                                   # once the project left that source watcher or the watcher's owner is no longer this address
 }
 
 type EnergyAttestation @entity(immutable: false) {

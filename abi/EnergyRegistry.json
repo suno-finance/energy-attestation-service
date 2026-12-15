@@ -332,6 +332,17 @@
     "type": "error"
   },
   {
+    "inputs": [
+      {
+        "internalType": "uint64",
+        "name": "projectId",
+        "type": "uint64"
+      }
+    ],
+    "name": "StaleProjectTransfer",
+    "type": "error"
+  },
+  {
     "inputs": [],
     "name": "UUPSUnauthorizedCallContext",
     "type": "error"
@@ -856,6 +867,12 @@
         "internalType": "uint64",
         "name": "toWatcherId",
         "type": "uint64"
+      },
+      {
+        "indexed": false,
+        "internalType": "address",
+        "name": "proposer",
+        "type": "address"
       }
     ],
     "name": "ProjectTransferProposed",
@@ -1389,8 +1406,18 @@
     "outputs": [
       {
         "internalType": "uint64",
-        "name": "",
+        "name": "toWatcherId",
         "type": "uint64"
+      },
+      {
+        "internalType": "uint64",
+        "name": "fromWatcherId",
+        "type": "uint64"
+      },
+      {
+        "internalType": "address",
+        "name": "proposer",
+        "type": "address"
       }
     ],
     "stateMutability": "view",

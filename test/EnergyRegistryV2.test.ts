@@ -5,7 +5,7 @@ import { expect } from "chai";
 import { ZeroAddress, ZeroHash, id as keccakId } from "ethers";
 import hre from "hardhat";
 import type { NetworkConnection } from "hardhat/types/network.js";
-import { attest, attestRequest, deployStack } from "./helpers.js";
+import { attest, attestRequest, deployStack, v1TransferProject } from "./helpers.js";
 
 const MAX_UINT192 = (1n << 192n) - 1n;
 
@@ -638,14 +638,14 @@ describe("EnergyRegistry v2", function () {
       const { uid } = await attest(f, f.attester, 1, 1000, [500n]);
       await expect(f.registry.connect(f.watcherOwner).proposeProjectTransfer(1, 2))
         .to.emit(f.registry, "ProjectTransferProposed")
-        .withArgs(1, 1, 2);
-      expect(await f.registry.getPendingProjectTransfer(1)).to.equal(2n);
+        .withArgs(1, 1, 2, f.watcherOwner.address);
+      expect(await f.registry.getPendingProjectTransfer(1)).to.deep.equal([2n, 1n, f.watcherOwner.address]);
       expect(await f.registry.getProjectWatcherId(1)).to.equal(1n);
       expect(await f.registry.getTotalGeneratedEnergyByWatcher(1)).to.equal(500n);
       await expect(f.registry.connect(f.secondOwner).acceptProjectTransfer(1))
         .to.emit(f.registry, "ProjectTransferred")
         .withArgs(1, 1, 2);
-      expect(await f.registry.getPendingProjectTransfer(1)).to.equal(0n);
+      expect(await f.registry.getPendingProjectTransfer(1)).to.deep.equal([0n, 0n, ZeroAddress]);
       expect(await f.registry.getProjectWatcherId(1)).to.equal(2n);
       expect(await f.registry.getTotalGeneratedEnergyByWatcher(1)).to.equal(0n);
       expect(await f.registry.getTotalGeneratedEnergyByWatcher(2)).to.equal(500n); // watcher 2 had 0
@@ -671,7 +671,7 @@ describe("EnergyRegistry v2", function () {
       await f.registry.connect(third).registerWatcher("Third"); // watcher 3
       await f.registry.connect(f.watcherOwner).proposeProjectTransfer(1, 2);
       await f.registry.connect(f.watcherOwner).proposeProjectTransfer(1, 3);
-      expect(await f.registry.getPendingProjectTransfer(1)).to.equal(3n);
+      expect((await f.registry.getPendingProjectTransfer(1))[0]).to.equal(3n);
       await expect(f.registry.connect(f.secondOwner).acceptProjectTransfer(1))
         .to.be.revertedWithCustomError(f.registry, "UnauthorizedWatcherOwner")
         .withArgs(f.secondOwner.address, 3);
@@ -695,7 +695,7 @@ describe("EnergyRegistry v2", function () {
       await expect(f.registry.connect(f.watcherOwner).cancelProjectTransfer(1))
         .to.emit(f.registry, "ProjectTransferCancelled")
         .withArgs(1, 1, 2);
-      expect(await f.registry.getPendingProjectTransfer(1)).to.equal(0n);
+      expect((await f.registry.getPendingProjectTransfer(1))[0]).to.equal(0n);
       await expect(f.registry.connect(f.secondOwner).acceptProjectTransfer(1))
         .to.be.revertedWithCustomError(f.registry, "NoPendingProjectTransfer")
         .withArgs(1);
@@ -730,10 +730,14 @@ describe("EnergyRegistry v2", function () {
       await expect(f.registry.connect(f.watcherOwner).acceptProjectTransfer(1))
         .to.be.revertedWithCustomError(f.registry, "UnauthorizedWatcherOwner")
         .withArgs(f.watcherOwner.address, 2);
-      // Source watcher changes hands: the proposal stays, and the new source owner can cancel it
+      // Source watcher changes hands: the proposal stays readable but is stale (the new source owner never
+      // consented), so the target cannot accept it; the new source owner can cancel it
       await f.registry.connect(f.watcherOwner).transferWatcherOwnership(1, f.other.address);
       await f.registry.connect(f.other).acceptWatcherOwnership(1);
-      expect(await f.registry.getPendingProjectTransfer(1)).to.equal(2n);
+      expect(await f.registry.getPendingProjectTransfer(1)).to.deep.equal([2n, 1n, f.watcherOwner.address]);
+      await expect(f.registry.connect(f.secondOwner).acceptProjectTransfer(1))
+        .to.be.revertedWithCustomError(f.registry, "StaleProjectTransfer")
+        .withArgs(1);
       await f.registry.connect(f.other).cancelProjectTransfer(1);
       // A deregistered project cannot be accepted; its stale proposal can still be cancelled
       await f.registry.connect(f.other).proposeProjectTransfer(2, 2);
@@ -741,8 +745,48 @@ describe("EnergyRegistry v2", function () {
       await expect(f.registry.connect(f.secondOwner).acceptProjectTransfer(2))
         .to.be.revertedWithCustomError(f.registry, "ProjectNotRegistered")
         .withArgs(2);
-      expect(await f.registry.getPendingProjectTransfer(2)).to.equal(2n);
+      expect((await f.registry.getPendingProjectTransfer(2))[0]).to.equal(2n);
       await f.registry.connect(f.other).cancelProjectTransfer(2);
+    });
+
+    it("a proposal is stale while the source watcher is owned by anyone but the proposer", async function () {
+      const { networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      await f.registry.connect(f.watcherOwner).proposeProjectTransfer(1, 2);
+      await f.registry.connect(f.watcherOwner).transferWatcherOwnership(1, f.other.address);
+      await f.registry.connect(f.other).acceptWatcherOwnership(1);
+      await expect(f.registry.connect(f.secondOwner).acceptProjectTransfer(1))
+        .to.be.revertedWithCustomError(f.registry, "StaleProjectTransfer")
+        .withArgs(1);
+      // Ownership returns to the proposer: the original proposal is valid again (same source and proposer)
+      await f.registry.connect(f.other).transferWatcherOwnership(1, f.watcherOwner.address);
+      await f.registry.connect(f.watcherOwner).acceptWatcherOwnership(1);
+      await f.registry.connect(f.secondOwner).acceptProjectTransfer(1);
+      expect(await f.registry.getProjectWatcherId(1)).to.equal(2n);
+    });
+
+    it("a proposal is stale once the project moved under another watcher (v1 one-step transfer during a rollback)", async function () {
+      const { ethers, networkHelpers } = await hre.network.connect();
+      const f = await networkHelpers.loadFixture(v2Fixture);
+      // Watcher 3 has the same owner as watcher 1, so only the source-watcher binding catches this
+      await f.registry.connect(f.watcherOwner).registerWatcher("Same owner"); // watcher 3
+      await f.registry.connect(f.watcherOwner).proposeProjectTransfer(1, 2);
+      // Rollback to v1, one-step transfer to watcher 3 (v1 never touches slot 26), then v2 again
+      const v1 = await (await ethers.getContractFactory("EnergyRegistryV1")).deploy();
+      await f.registry.upgradeToAndCall(await v1.getAddress(), "0x");
+      await v1TransferProject(f, f.watcherOwner, 1, 3);
+      const v2 = await (await ethers.getContractFactory("EnergyRegistry")).deploy();
+      await f.registry.upgradeToAndCall(await v2.getAddress(), "0x");
+      expect(await f.registry.getProjectWatcherId(1)).to.equal(3n);
+      expect(await f.registry.getPendingProjectTransfer(1)).to.deep.equal([2n, 1n, f.watcherOwner.address]);
+      await expect(f.registry.connect(f.secondOwner).acceptProjectTransfer(1))
+        .to.be.revertedWithCustomError(f.registry, "StaleProjectTransfer")
+        .withArgs(1);
+      // Only the current source owner (owner of watcher 3) can clear it
+      await expect(f.registry.connect(f.secondOwner).cancelProjectTransfer(1))
+        .to.be.revertedWithCustomError(f.registry, "UnauthorizedWatcherOwner")
+        .withArgs(f.secondOwner.address, 3);
+      await f.registry.connect(f.watcherOwner).cancelProjectTransfer(1);
     });
 
     it("a self-transfer (target = source) needs the same owner to accept and only reorders the list", async function () {
@@ -760,6 +804,7 @@ describe("EnergyRegistry v2", function () {
       const f = await networkHelpers.loadFixture(v2Fixture);
       expect(f.registry.interface.getFunction("transferProject")).to.equal(null);
       expect(f.registry.interface.getError("NoPendingProjectTransfer")).to.not.equal(null);
+      expect(f.registry.interface.getError("StaleProjectTransfer")).to.not.equal(null);
     });
   });
 

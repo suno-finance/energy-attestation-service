@@ -42,7 +42,7 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `getNextProjectId()` | `0x06c88c2b` | view | `uint64` |
 | `getNextWatcherId()` | `0xfc621379` | view | `uint64` |
 | `getPendingEnergyTypeAdmin()` | `0x54614cc7` | view | `address` |
-| `getPendingProjectTransfer(uint64 projectId)` | `0x09b2689a` | view | `uint64` |
+| `getPendingProjectTransfer(uint64 projectId)` | `0x09b2689a` | view | `uint64 toWatcherId, uint64 fromWatcherId, address proposer` |
 | `getPendingWatcherOwner(uint64 watcherId)` | `0xabaed435` | view | `address` |
 | `getProject(uint64 projectId)` | `0x9d699a45` | view | `(uint64 watcherId, bool registered, uint8 energyType, string name)` |
 | `getProjectContext(uint64 projectId)` | `0xee8cbc35` | view | `bool registered, uint64 watcherId, uint8 energyType` |
@@ -110,7 +110,7 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `ProjectMetadataURISet(uint64,string)` | `ProjectMetadataURISet(uint64 indexed projectId, string uri)` | projectId | `0x84d6a78d09089a41ce72e8c8659620805699506f94df89e328a546a09b75cf09` |
 | `ProjectRegistered(uint64,uint64,string,uint8)` | `ProjectRegistered(uint64 indexed projectId, uint64 indexed watcherId, string name, uint8 energyType)` | projectId, watcherId | `0x26067c060a09434ccfebe6434048637b08a4bc8c48eab0587c0c090116e36cdc` |
 | `ProjectTransferCancelled(uint64,uint64,uint64)` | `ProjectTransferCancelled(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId)` | projectId, fromWatcherId, toWatcherId | `0x0557ac5390eb756f371cb666666e07ce5c7acd153b4c2ab7548a64a4561d50f5` |
-| `ProjectTransferProposed(uint64,uint64,uint64)` | `ProjectTransferProposed(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId)` | projectId, fromWatcherId, toWatcherId | `0x5e5268a53bbf525c620bd42f0c0df1b1fa5d4d7c8705016b875a305066a1f1c3` |
+| `ProjectTransferProposed(uint64,uint64,uint64,address)` | `ProjectTransferProposed(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId, address proposer)` | projectId, fromWatcherId, toWatcherId | `0x2b095132e7c84cd190722f75719bba411d2efc31bc51f097491b902ad924b04d` |
 | `ProjectTransferred(uint64,uint64,uint64)` | `ProjectTransferred(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId)` | projectId, fromWatcherId, toWatcherId | `0x6ecf7bcf6f3febd589d55f29eb18f67b74d65bbcf542dc5765fc8630d0f66a3c` |
 | `ResolverAuthorized(address)` | `ResolverAuthorized(address indexed resolver)` | resolver | `0x2c3901e3fb770eb03de86a9d260bd78efb1582f427318c892172df56e3198119` |
 | `ResolverDeauthorized(address)` | `ResolverDeauthorized(address indexed resolver)` | resolver | `0x62de76ce57d7f1bdcf921ae27bb8abeefa20ed655389dabc18c9e7eec0308048` |
@@ -154,6 +154,7 @@ Generated from the compiled contracts of this commit. The machine-readable ABIs 
 | `ProjectNotRegistered(uint64 projectId)` | `0x1c65a392` |
 | `ReplacementPeriodMismatch(uint64 projectId, uint64 expectedFrom, uint64 actualFrom, uint64 expectedTo, uint64 actualTo)` | `0xf862fa93` |
 | `ReplacementUidEqualsOld(bytes32 uid)` | `0xd67fffd2` |
+| `StaleProjectTransfer(uint64 projectId)` | `0xb256032a` |
 | `UnauthorizedEnergyTypeAdmin(address caller)` | `0x928eaca4` |
 | `UnauthorizedPendingEnergyTypeAdmin(address caller)` | `0xf2800b7b` |
 | `UnauthorizedPendingWatcherOwner(address caller, uint64 watcherId)` | `0xed04490f` |

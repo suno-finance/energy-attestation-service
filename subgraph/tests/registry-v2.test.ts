@@ -340,6 +340,7 @@ describe("two-step project transfer (v2)", () => {
     projectTransferProposed(1, 1, 2);
     let p = Project.load("1")!;
     assert.stringEquals("2", p.pendingTransferTo!);
+    assert.bytesEquals(Address.fromString(OWNER), p.pendingTransferProposer!);
     assert.stringEquals("1", p.watcher);
     assert.bigIntEquals(n(1000), Watcher.load("1")!.totalGeneratedWh);
     projectTransferProposed(1, 1, 3);
@@ -360,6 +361,7 @@ describe("two-step project transfer (v2)", () => {
     projectTransferCancelled(1, 1, 2);
     let p = Project.load("1")!;
     assert.assertTrue(p.pendingTransferTo === null);
+    assert.assertTrue(p.pendingTransferProposer === null);
     assert.stringEquals("1", p.watcher);
     assert.bigIntEquals(n(0), Watcher.load("2")!.totalGeneratedWh);
   });

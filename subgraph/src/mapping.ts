@@ -263,6 +263,7 @@ export function handleProjectRegistered(event: ProjectRegistered): void {
   project.createdAt = event.block.timestamp;
   project.createdAtBlock = event.block.number;
   project.pendingTransferTo = null;
+  project.pendingTransferProposer = null;
   // energyType=0 means consumer (no generation source) — leave null
   project.energyType = event.params.energyType != 0
     ? event.params.energyType.toString()
@@ -318,6 +319,7 @@ export function handleProjectTransferred(event: ProjectTransferred): void {
   project.watcher = toWatcherId;
   // v2: emitted by acceptProjectTransfer, which clears the proposal (v1's one-step transfer had none)
   project.pendingTransferTo = null;
+  project.pendingTransferProposer = null;
   project.save();
 }
 
@@ -327,6 +329,7 @@ export function handleProjectTransferProposed(event: ProjectTransferProposed): v
   let project = Project.load(event.params.projectId.toString());
   if (project == null) return;
   project.pendingTransferTo = event.params.toWatcherId.toString();
+  project.pendingTransferProposer = event.params.proposer;
   project.save();
 }
 
@@ -334,6 +337,7 @@ export function handleProjectTransferCancelled(event: ProjectTransferCancelled):
   let project = Project.load(event.params.projectId.toString());
   if (project == null) return;
   project.pendingTransferTo = null;
+  project.pendingTransferProposer = null;
   project.save();
 }
 

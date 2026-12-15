@@ -60,7 +60,7 @@ dataSources:
           handler: handleProjectDeregistered
         - event: ProjectTransferred(indexed uint64,indexed uint64,indexed uint64)
           handler: handleProjectTransferred
-        - event: ProjectTransferProposed(indexed uint64,indexed uint64,indexed uint64)
+        - event: ProjectTransferProposed(indexed uint64,indexed uint64,indexed uint64,address)
           handler: handleProjectTransferProposed
         - event: ProjectTransferCancelled(indexed uint64,indexed uint64,indexed uint64)
           handler: handleProjectTransferCancelled

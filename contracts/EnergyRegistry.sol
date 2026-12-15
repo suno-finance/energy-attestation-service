@@ -57,6 +57,16 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         uint192 energyWh;    // Total energy of the attestation in Wh (sum of its readings)
     }
 
+    /// @notice A project transfer proposed by proposeProjectTransfer and not yet accepted or cancelled.
+    ///         It is bound to the state it was proposed in: acceptProjectTransfer requires the project to
+    ///         still be under fromWatcherId and that watcher to still be owned by proposer.
+    ///         toWatcherId == 0 marks "none" (watcher IDs start at 1). Two storage slots per entry.
+    struct PendingProjectTransfer {
+        address proposer;     // Owner of fromWatcherId when the transfer was proposed
+        uint64 toWatcherId;   // Target watcher (packed with proposer in the first slot)
+        uint64 fromWatcherId; // Watcher the project was under when the transfer was proposed (second slot)
+    }
+
     // ──────────────────────────────────────────────
     //  State (version 1 layout — never reorder, retype or remove)
     // ──────────────────────────────────────────────
@@ -138,9 +148,9 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     // Pending energy type admin proposed via transferEnergyTypeAdmin (two-step). address(0) = none.
     address private _pendingEnergyTypeAdmin;
 
-    // Pending project transfer proposed via proposeProjectTransfer (two-step): projectId => target
-    // watcherId. 0 = none (watcher IDs start at 1).
-    mapping(uint64 => uint64) private _pendingProjectTransfers;
+    // Pending project transfer proposed via proposeProjectTransfer (two-step): projectId => proposal.
+    // toWatcherId == 0 = none. The mapping itself takes one declared slot (26); each entry takes two.
+    mapping(uint64 => PendingProjectTransfer) private _pendingProjectTransfers;
 
     /// @dev Storage gap for future upgrades. Version 1 had 50 slots; version 2 appended 5 slot-sized
     ///      variables above, so 45 remain. Consumed slots + remaining gap must always equal 50.
@@ -173,7 +183,7 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     event ProjectTransferred(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId);
     /// @notice Emitted when the source watcher owner proposes a project transfer (proposeProjectTransfer).
     ///         The project does not move until the target watcher owner calls acceptProjectTransfer.
-    event ProjectTransferProposed(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId);
+    event ProjectTransferProposed(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId, address proposer);
     /// @notice Emitted when the source watcher owner withdraws a pending project transfer (cancelProjectTransfer).
     event ProjectTransferCancelled(uint64 indexed projectId, uint64 indexed fromWatcherId, uint64 indexed toWatcherId);
     /// @notice Emitted for every new (non-replacement) attestation recorded.
@@ -255,6 +265,7 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     error AttestationRecordExists(bytes32 uid);
     error ReplacementUidEqualsOld(bytes32 uid);
     error NoPendingProjectTransfer(uint64 projectId);
+    error StaleProjectTransfer(uint64 projectId);
 
     // ──────────────────────────────────────────────
     //  Modifiers
@@ -589,8 +600,12 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         if (!_watchers[toWatcherId].registered) revert WatcherNotRegistered(toWatcherId);
         _requireNotSuspended(fromWatcherId);
         _requireNotSuspended(toWatcherId);
-        _pendingProjectTransfers[projectId] = toWatcherId;
-        emit ProjectTransferProposed(projectId, fromWatcherId, toWatcherId);
+        _pendingProjectTransfers[projectId] = PendingProjectTransfer({
+            proposer: msg.sender,
+            toWatcherId: toWatcherId,
+            fromWatcherId: fromWatcherId
+        });
+        emit ProjectTransferProposed(projectId, fromWatcherId, toWatcherId, msg.sender);
     }
 
     /// @notice Withdraw a pending project transfer. Only the owner of the project's current (source)
@@ -599,7 +614,7 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     /// @dev Reverts with NoPendingProjectTransfer if nothing is pending (also for unknown projects), then
     ///      UnauthorizedWatcherOwner(caller, fromWatcherId). Emits ProjectTransferCancelled.
     function cancelProjectTransfer(uint64 projectId) external {
-        uint64 toWatcherId = _pendingProjectTransfers[projectId];
+        uint64 toWatcherId = _pendingProjectTransfers[projectId].toWatcherId;
         if (toWatcherId == 0) revert NoPendingProjectTransfer(projectId);
         uint64 fromWatcherId = _projects[projectId].watcherId;
         _requireWatcherOwner(fromWatcherId);
@@ -613,16 +628,25 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
     ///         Removes the project from the source watcher's project list and appends it to the target's.
     ///         Per-project attesters stay with the project; watcher-wide attesters do not carry over.
     ///         Per-UID records and attested periods are keyed by project, so they are unaffected.
+    ///         The proposal is only valid in the state it was made in: if the project is no longer under
+    ///         the proposal's source watcher, or that watcher's owner is no longer the proposer (e.g. the
+    ///         watcher changed hands after proposing), it reverts StaleProjectTransfer; the current
+    ///         source owner can cancel it or propose again.
     /// @dev Reverts, in this order: ProjectNotRegistered; NoPendingProjectTransfer;
-    ///      UnauthorizedWatcherOwner(caller, toWatcherId); WatcherIsSuspended(fromWatcherId);
-    ///      WatcherIsSuspended(toWatcherId). Clears the proposal and emits ProjectTransferred.
+    ///      UnauthorizedWatcherOwner(caller, toWatcherId); StaleProjectTransfer(projectId);
+    ///      WatcherIsSuspended(fromWatcherId); WatcherIsSuspended(toWatcherId). Clears the proposal and
+    ///      emits ProjectTransferred.
     ///      Scans the source watcher's project list (unbounded), so gas grows linearly with it.
     function acceptProjectTransfer(uint64 projectId) external {
         if (!_projects[projectId].registered) revert ProjectNotRegistered(projectId);
-        uint64 toWatcherId = _pendingProjectTransfers[projectId];
+        PendingProjectTransfer memory pending = _pendingProjectTransfers[projectId];
+        uint64 toWatcherId = pending.toWatcherId;
         if (toWatcherId == 0) revert NoPendingProjectTransfer(projectId);
         _requireWatcherOwner(toWatcherId);
         uint64 fromWatcherId = _projects[projectId].watcherId;
+        if (fromWatcherId != pending.fromWatcherId || _watchers[fromWatcherId].owner != pending.proposer) {
+            revert StaleProjectTransfer(projectId);
+        }
         _requireNotSuspended(fromWatcherId);
         _requireNotSuspended(toWatcherId);
         delete _pendingProjectTransfers[projectId];
@@ -937,10 +961,15 @@ contract EnergyRegistry is Initializable, UUPSUpgradeable, IEnergyRegistry, Owna
         return _pendingWatcherOwners[watcherId];
     }
 
-    /// @notice Returns the target watcher of the pending transfer proposed by proposeProjectTransfer,
-    ///         or 0 if none.
-    function getPendingProjectTransfer(uint64 projectId) external view returns (uint64) {
-        return _pendingProjectTransfers[projectId];
+    /// @notice Returns the pending transfer proposed by proposeProjectTransfer: target watcher, source
+    ///         watcher and proposer at proposal time; (0, 0, address(0)) if none.
+    function getPendingProjectTransfer(uint64 projectId)
+        external
+        view
+        returns (uint64 toWatcherId, uint64 fromWatcherId, address proposer)
+    {
+        PendingProjectTransfer memory pending = _pendingProjectTransfers[projectId];
+        return (pending.toWatcherId, pending.fromWatcherId, pending.proposer);
     }
 
     /// @notice Returns true if the contract owner has suspended the watcher (see suspendWatcher).
