@@ -73,13 +73,14 @@ describe("Gas: registry v1 vs v2 (real EAS)", function () {
       if (r.scenario.startsWith("replacement")) {
         // v2 writes the new UID's record into a fresh slot (22,100 cold SSTORE) and reads the old
         // record (2,100 cold SLOAD); v1 rewrote the legacy period map instead (~5,000).
-        expect(delta, r.scenario).to.be.lessThan(20_500n);
+        expect(delta, r.scenario).to.be.lessThan(20_800n);
       } else {
         // The record SSTORE (22,100) replaces v1's period-map SLOAD + SSTORE (2,100 + 20,000), so the
         // swap is neutral; what remains is the suspension check (one cold SLOAD, 2,100) plus a few
         // hundred gas of extra code (registered guard, uint192 bound, period / zero-UID / UID-reuse
-        // guards; the reuse check reads the slot written next, so its cold surcharge is not paid twice).
-        expect(delta, r.scenario).to.be.lessThan(2_100n + 600n);
+        // guards; the reuse check reads the slot written next, so its cold surcharge is not paid twice)
+        // and the longer function dispatch of the larger v2 ABI.
+        expect(delta, r.scenario).to.be.lessThan(2_100n + 900n);
         expect(delta, r.scenario).to.be.greaterThan(0n);
       }
     }

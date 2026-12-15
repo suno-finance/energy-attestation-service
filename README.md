@@ -350,7 +350,7 @@ Exact signatures, return types, selectors, event topics and error selectors of b
 
 The watcher owner registers projects under their watcher via `registerProject(uint64 watcherId, string name, uint8 energyType) returns (uint64 projectId)`. Each project gets a sequential `projectId` (from 1) and is declared as either a **consumer** (`energyType = 0`) or a **generator** (`energyType = 1–N`, where the ID specifies the generation source type) at creation time — this cannot be changed later. Only the watcher owner can register, deregister (`deregisterProject(uint64 projectId)`), transfer or manage attesters for their own projects.
 
-Deregistration is irreversible: there is no re-registration function and IDs are never reused. It changes no accumulator: the project's totals, its chain tip and its attesters stay in storage and the project stays in `getWatcherProjects`, so the watcher's totals keep including it. Afterwards attestations and replacements revert (`ProjectNotRegistered`, from the resolver), and so do `setProjectMetadataURI`, `addAttester(s)`, `removeAttester(s)`, `transferProject` and a second `deregisterProject` (`ProjectNotRegistered(projectId)`). Deregistration is allowed while the watcher is suspended.
+Deregistration is irreversible: there is no re-registration function and IDs are never reused. It changes no accumulator: the project's totals, its chain tip and its attesters stay in storage and the project stays in `getWatcherProjects`, so the watcher's totals keep including it. Afterwards attestations and replacements revert (`ProjectNotRegistered`: the resolver checks it first, and since v2 the registry's `recordAttestation` / `recordReplacement` enforce it too), and so do `setProjectMetadataURI`, `addAttester(s)`, `removeAttester(s)`, `proposeProjectTransfer`, `acceptProjectTransfer` and a second `deregisterProject` (`ProjectNotRegistered(projectId)`). A transfer proposal pending at deregistration stays readable and can still be cancelled (`cancelProjectTransfer`), but never accepted. Deregistration is allowed while the watcher is suspended.
 
 **3. Attesters are whitelisted per project (or watcher-wide)**
 
@@ -368,7 +368,7 @@ This covers the IoT failover case: add both the device wallet and a manual backu
 
 - An attester authorized by watcher A (per project of A, or watcher-wide on A) **cannot** attest to a project while it belongs to watcher B, unless B's owner authorizes it
 - Watcher A's owner **cannot** call any management function on watcher B or on B's projects
-- **Exception, project transfer (v1 behaviour, kept):** `transferProject` needs only the *source* owner. A can move one of its projects into B without B's consent; the project brings its totals (B's watcher totals grow) and its per-project attesters, which can then attest to that project under B. B's owner can afterwards remove those attesters, deregister the project or transfer it on; B cannot refuse the transfer. A two-step (propose/accept) project transfer would need a contract change. Transfers from or to a suspended watcher revert
+- **Project transfer needs both owners (v2):** A's owner proposes (`proposeProjectTransfer`) and B's owner accepts (`acceptProjectTransfer`); nothing moves until B accepts, so A cannot push a project, its totals or its per-project attesters into B. Once accepted, the project brings its totals (B's watcher totals grow) and its per-project attesters, which can then attest to that project under B; B's owner can remove them. (v1's one-step `transferProject` needed only the source owner; it was removed in v2.) Proposing and accepting revert if either watcher is suspended
 - The contract enforces this between watchers at the EVM level. It does **not** protect watchers from the registry owner: see the [trust model](#trust-model) below
 
 **5. Energy accumulators**
@@ -382,7 +382,7 @@ The registry keeps four running totals (in Wh); each attestation updates the two
 
 Consumer project attestations never inflate generation totals, and vice versa. Replacements adjust the correct accumulator automatically. There is **no protocol-wide accumulator on-chain**: protocol-wide figures are computed by indexers such as the subgraph.
 
-Invariants (checked `uint256` arithmetic, no saturation): a project's total = the sum of `energyWh` of its current (not replaced) attestations, as long as every legacy replacement's caller-supplied `oldEnergyWh` was the replaced attestation's real energy (always true for the deployed resolver); a watcher's total = the sum of the totals of the projects currently in `getWatcherProjects` (deregistered ones included; `transferProject` moves the project's totals). A replacement computes `total − oldEnergyWh + newEnergyWh`, so an `oldEnergyWh` larger than the total reverts with `Panic(0x11)` instead of going negative. Overflowing a `uint256` total is not reachable in practice (each attestation is at most `type(uint192).max`).
+Invariants (checked `uint256` arithmetic, no saturation): a project's total = the sum of `energyWh` of its current (not replaced) attestations, as long as every legacy replacement's caller-supplied `oldEnergyWh` was the replaced attestation's real energy (always true for the deployed resolver); a watcher's total = the sum of the totals of the projects currently in `getWatcherProjects` (deregistered ones included; an accepted project transfer moves the project's totals). A replacement computes `total − oldEnergyWh + newEnergyWh`, so an `oldEnergyWh` larger than the total reverts with `Panic(0x11)` instead of going negative. Overflowing a `uint256` total is not reachable in practice (each attestation is at most `type(uint192).max`).
 
 **6. No duplicate periods**
 
@@ -392,11 +392,22 @@ The registry prevents the same `(projectId, fromTimestamp, toTimestamp)` combina
 
 Watcher owners hand off control in two steps: `transferWatcherOwnership(watcherId, newOwner)` proposes a new owner (`address(0)` is rejected; a new proposal overwrites the pending one) and `acceptWatcherOwnership(watcherId)`, called by `newOwner`, completes it. There is no cancel function: to withdraw a proposal, propose the current owner's own address (then the pending entry points to the owner, who can accept it or leave it; either way nobody else can take over). The energy type admin works the same way (`transferEnergyTypeAdmin` to itself). Until then the current owner keeps full control; `getPendingWatcherOwner(watcherId)` shows the proposal. Useful for key rotation or team changes, and it prevents handing a watcher to a mistyped address.
 
-**8. Project transfer**
+**8. Project transfer (two-step, v2)**
 
-The current watcher owner can move a registered project to another registered watcher via `transferProject(uint64 projectId, uint64 toWatcherId)`. All accumulated energy totals are migrated to the new watcher automatically. Per-project attesters stay with the project; watcher-wide attesters of the old watcher do not carry over (the new watcher's watcher-wide attesters apply). The chain tip (`getProjectLastTimestamp`) and the attestation history belong to the project and move with it. Neither watcher may be suspended. **The target watcher does not consent** (see [tenant isolation](#multi-tenant-architecture), point 4). Useful when an external monitoring service takes over or a project is sold to another organization.
+A registered project moves to another registered watcher in two steps, so the target watcher consents:
 
-Errors, in the order they are checked: `ProjectNotRegistered(projectId)` (unknown or deregistered), `UnauthorizedWatcherOwner(caller, fromWatcherId)`, `WatcherNotRegistered(toWatcherId)`, `WatcherIsSuspended(fromWatcherId)`, `WatcherIsSuspended(toWatcherId)`. A transfer to the same watcher is valid: totals are unchanged and the project moves to the end of `getWatcherProjects`. The call scans the source watcher's project list (`getWatcherProjects`, unbounded; deregistered projects stay in it), so its gas grows linearly with that list.
+1. `proposeProjectTransfer(uint64 projectId, uint64 toWatcherId)` — called by the owner of the project's current (source) watcher. Emits `ProjectTransferProposed(projectId, fromWatcherId, toWatcherId, proposer)`. Nothing moves yet. A new proposal overwrites the pending one. `getPendingProjectTransfer(projectId)` returns `(toWatcherId, fromWatcherId, proposer)`, `(0, 0, 0x0)` if none.
+2. `acceptProjectTransfer(uint64 projectId)` — called by the owner of the target watcher. Moves the project and emits `ProjectTransferred(projectId, fromWatcherId, toWatcherId)`; clears the proposal.
+
+`cancelProjectTransfer(uint64 projectId)` — called by the current source watcher owner — withdraws a pending proposal (`ProjectTransferCancelled(projectId, fromWatcherId, toWatcherId)`); it is allowed while either watcher is suspended and on a deregistered project.
+
+A proposal is bound to the state it was made in: accepting reverts with `StaleProjectTransfer(projectId)` if the project is no longer under the proposal's source watcher or that watcher's owner is no longer the proposer (for example, the source watcher changed hands after proposing: its new owner never agreed). The current source owner then cancels or proposes again. If the watcher returns to the proposer, the proposal is valid again.
+
+On accept, all accumulated energy totals are migrated to the new watcher. Per-project attesters stay with the project; watcher-wide attesters of the old watcher do not carry over (the new watcher's watcher-wide attesters apply). The chain tip (`getProjectLastTimestamp`), the attestation history, per-UID records and attested periods belong to the project and move with it. Neither watcher may be suspended, neither when proposing nor when accepting. Useful when an external monitoring service takes over or a project is sold to another organization.
+
+Errors, in the order they are checked. `proposeProjectTransfer`: `ProjectNotRegistered(projectId)` (unknown or deregistered), `UnauthorizedWatcherOwner(caller, fromWatcherId)`, `WatcherNotRegistered(toWatcherId)`, `WatcherIsSuspended(fromWatcherId)`, `WatcherIsSuspended(toWatcherId)`. `acceptProjectTransfer`: `ProjectNotRegistered(projectId)`, `NoPendingProjectTransfer(projectId)`, `UnauthorizedWatcherOwner(caller, toWatcherId)`, `StaleProjectTransfer(projectId)`, `WatcherIsSuspended(fromWatcherId)`, `WatcherIsSuspended(toWatcherId)`. `cancelProjectTransfer`: `NoPendingProjectTransfer(projectId)` (also for unknown projects), `UnauthorizedWatcherOwner(caller, fromWatcherId)`. A transfer to the same watcher is valid (its owner proposes and accepts): totals are unchanged and the project moves to the end of `getWatcherProjects`. The accept scans the source watcher's project list (`getWatcherProjects`, unbounded; deregistered projects stay in it), so its gas grows linearly with that list.
+
+v1 had a one-step `transferProject(projectId, toWatcherId)` that needed only the source owner; v2 removes it (its selector no longer exists on the proxy), so integrations must switch to propose/accept.
 
 <a id="watcher-projects-order"></a>**Order of `getWatcherProjects`.** Registration and an incoming transfer append the project at the end. An outgoing transfer removes it by swap-and-pop: the last element takes the removed project's position. Nothing else changes the list (deregistration keeps the project in it). Treat the list as a set: its order is deterministic but changes with transfers, so do not rely on it beyond this rule.
 
@@ -406,7 +417,7 @@ The registry owner can `suspendWatcher(watcherId, reason)` and later `unsuspendW
 
 - new attestations for any of its projects revert with `WatcherIsSuspended(watcherId)`;
 - `registerProject` under it reverts;
-- `transferProject` from it or to it reverts (so its totals cannot be moved into a fresh watcher);
+- `proposeProjectTransfer` and `acceptProjectTransfer` from it or to it revert (so its totals cannot be moved into a fresh watcher; a proposal made before the suspension cannot be accepted during it), while `cancelProjectTransfer` stays allowed;
 - **replacements are still allowed**, so the watcher can correct its numbers; the owner unsuspends after verifying. This means a suspended watcher's per-project and per-watcher totals **can still change** (through replacements) while it is suspended; they stay excluded from any global figure an indexer computes;
 - attester management, project metadata, deregistration, ownership proposals **and their acceptance** stay available (suspension belongs to the watcher, not to its owner address: a new owner inherits it).
 
@@ -453,7 +464,7 @@ All of this is inside the trust model and visible in events. Why there is no gua
 | **Registry owner**    | Initial owner set in `initialize()` (two-step transferable); Polygon/Celo: `0x8713…19f9` (EOA) | Upgrade the registry (UUPS), authorize resolvers (incl. direct writers), deauthorize resolvers (halts attestations), suspend/unsuspend watchers, transfer ownership. Fully trusted: see the [trust model](#trust-model) |
 | **Resolver owner**    | Resolver deployer (two-step transferable); first owner `0x8713…19f9` on all networks | Emergency pause/unpause of that resolver (trusted: can halt attestations) |
 | **Energy type admin** | Initial registry owner (two-step transferable); Polygon/Celo: `0x8713…19f9` (EOA) | Register and remove generation energy types (trusted: can relabel projects) |
-| **Watcher owner**     | Wallet that called `registerWatcher` | Register/deregister/transfer projects, manage attesters and metadata, propose a new watcher owner |
+| **Watcher owner**     | Wallet that called `registerWatcher` | Register/deregister projects, propose / cancel outgoing and accept incoming project transfers, manage attesters and metadata, propose a new watcher owner |
 | **Attester**          | Wallet whitelisted by watcher owner  | Submit energy attestations for authorized projects                                  |
 | **Anyone**            | Any wallet                           | Register a new watcher, read all public data                                        |
 
@@ -703,7 +714,7 @@ Deployed **once per network**. Holds all watcher, project, attester, and energy 
 
 Deployed as a **UUPS upgradeable proxy** (EIP-1967): the proxy address never changes; the implementation behind it can be upgraded to fix bugs or add features while preserving all on-chain state.
 
-**Ownership:** registry owner (`Ownable2Step`, renounce disabled). Only the owner can upgrade the implementation, authorize resolvers (including direct writers), deauthorize resolvers (halts attestations), suspend/unsuspend watchers and transfer ownership — see the [trust model](#trust-model). Since v2 the registry itself enforces that the project is registered on every attestation and replacement, and that its watcher is not suspended on new attestations (and on `registerProject` / `transferProject`); replacements are allowed while suspended.
+**Ownership:** registry owner (`Ownable2Step`, renounce disabled). Only the owner can upgrade the implementation, authorize resolvers (including direct writers), deauthorize resolvers (halts attestations), suspend/unsuspend watchers and transfer ownership — see the [trust model](#trust-model). Since v2 the registry itself enforces that the project is registered on every attestation and replacement, and that its watcher is not suspended on new attestations (and on `registerProject`, `proposeProjectTransfer` and `acceptProjectTransfer`); replacements are allowed while suspended.
 
 ### `EnergyAttestationResolver.sol` — Replaceable Logic
 
@@ -728,6 +739,7 @@ All state is publicly readable from `EnergyRegistry`. For historical queries, ti
 | `isWatcherRegistered(watcherId)`   | `bool`           |                                                                                          |
 | `getPendingWatcherOwner(watcherId)` | `address`       | Owner proposed by `transferWatcherOwnership`; `0x0` if none                              |
 | `isWatcherSuspended(watcherId)`    | `bool`           | `true` while the registry owner has the watcher suspended                                |
+| `getPendingProjectTransfer(projectId)` | `(uint64, uint64, address)` | v2: `(toWatcherId, fromWatcherId, proposer)` of the pending `proposeProjectTransfer`; `(0, 0, 0x0)` if none. Accepting it requires the project to still be under `fromWatcherId`, owned by `proposer` |
 | `getNextWatcherId()`               | `uint64`         | Iterate `1..nextWatcherId-1` to enumerate all watchers                                   |
 | `getProject(projectId)`            | `Project` struct | Fields: `watcherId` (uint64), `registered` (bool), `energyType` (uint8), `name` (string) |
 | `getProjectEnergyType(projectId)`  | `uint8`          | Raw stored value: `0` = consumer, `1–N` = generator energy source                        |
@@ -814,7 +826,9 @@ All events are emitted by `EnergyRegistry` so they persist across resolver upgra
 | `WatcherUnsuspended(watcherId)`                                                                      | `watcherId`                                 |                      | v2                                                            |
 | `ProjectRegistered(projectId, watcherId, name, energyType)`                                          | `projectId`, `watcherId`                    | `name`, `energyType` | `energyType`: 0=consumer, 1–N=generator                       |
 | `ProjectDeregistered(projectId)`                                                                     | `projectId`                                 |                      |                                                               |
-| `ProjectTransferred(projectId, fromWatcherId, toWatcherId)`                                          | `projectId`, `fromWatcherId`, `toWatcherId` |                      |                                                               |
+| `ProjectTransferProposed(projectId, fromWatcherId, toWatcherId, proposer)`                           | `projectId`, `fromWatcherId`, `toWatcherId` | `proposer`           | v2: emitted by `proposeProjectTransfer` (proposal only)       |
+| `ProjectTransferCancelled(projectId, fromWatcherId, toWatcherId)`                                    | `projectId`, `fromWatcherId`, `toWatcherId` |                      | v2: emitted by `cancelProjectTransfer`                        |
+| `ProjectTransferred(projectId, fromWatcherId, toWatcherId)`                                          | `projectId`, `fromWatcherId`, `toWatcherId` |                      | Since v2 emitted on `acceptProjectTransfer` (v1: `transferProject`) |
 | `AttesterAdded(projectId, attester)`                                                                 | `projectId`, `attester`                     |                      | Per-project whitelist                                         |
 | `AttesterRemoved(projectId, attester)`                                                               | `projectId`, `attester`                     |                      | Per-project whitelist                                         |
 | `WatcherAttesterAdded(watcherId, attester)`                                                          | `watcherId`, `attester`                     |                      | Watcher-wide whitelist                                        |
@@ -838,7 +852,7 @@ Errors are reverted by the contracts. Integrations and off-chain tooling should 
 
 **How errors reach an EAS caller.** `EAS.attest` / `multiAttest` call the resolver, which calls the registry; a revert in either propagates unchanged to the caller, so decode the revert data against the ABIs of EAS, the resolver and the registry. `ProjectNotRegistered(uint64)` exists in both contracts with the same selector (`0x1c65a392`); the resolver checks it first. Errors you can see when attesting, besides the tables below: resolver `EnforcedPause()` (resolver paused by its owner) and `Panic(0x11)` (sum of readings overflows `uint256`); EAS `InvalidSchema()`, `InvalidExpirationTime()`, `NotPayable()` (non-zero `value`), `NotFound()` (`refUID` does not exist), `Irrevocable()` / `AccessDenied()` / `AlreadyRevoked()` on revocation (only the original attester may revoke). EAS accepts a revoked `refUID`, but only replaced attestations can be revoked, so such a replacement reverts in the registry with `AttestationAlreadyReplaced(uid)`. Registry errors (e.g. `NonSequentialAttestation`, `WatcherIsSuspended`) arrive unchanged; `UnauthorizedResolver` means the resolver was deauthorized.
 
-**Which error wins.** Checks run in a fixed order and the first failing one is reported. An attestation through the deployed resolver: EAS's own checks (schema, `refUID` exists, `value`), then the resolver: `EnforcedPause()`, a revert without data if `attestation.data` does not decode as the schema (`abi.decode`), `ProjectNotRegistered`, `UnauthorizedAttester`, `InvalidReadingCount`, `InvalidReadingInterval`, `InvalidReadingsLength`, `InvalidMethod`, `Panic(0x11)` (readings sum), `TimestampOverflow`, `InvalidTimestamps`; for a replacement then `ReplacementProjectMismatch`, `ReplacementPeriodMismatch`. Then the registry (`UnauthorizedResolver` first): `recordAttestation` checks `ProjectNotRegistered`, `WatcherIsSuspended`, `PeriodAlreadyAttested` / `PeriodStartAlreadyAttested` (the start is occupied), `NonSequentialAttestation`, `InvalidPeriod`, `EnergyValueTooLarge`, `ZeroAttestationUid`, `AttestationRecordExists`; `recordReplacement` checks `ReplacementUidEqualsOld`, `AttestationAlreadyReplaced`, `ProjectNotRegistered`, `AttestationNotFound`, `InvalidPeriod`, `EnergyValueTooLarge`, `ZeroAttestationUid`, `AttestationRecordExists`. So resubmitting the exact period of the current tip gives `PeriodAlreadyAttested`, not `NonSequentialAttestation`. `registerProject` checks `WatcherNotRegistered`, `UnauthorizedWatcherOwner`, `WatcherIsSuspended`, `InvalidEnergyType`; `transferWatcherOwnership` checks `WatcherNotRegistered`, `UnauthorizedWatcherOwner`, `ZeroAddress`; `acceptWatcherOwnership` checks `WatcherNotRegistered`, `UnauthorizedPendingWatcherOwner`; `suspendWatcher` checks `OwnableUnauthorizedAccount`, `WatcherNotRegistered`, `WatcherIsSuspended`; `unsuspendWatcher` checks `OwnableUnauthorizedAccount`, `WatcherNotSuspended` (also for an unknown watcher id); `transferProject` is listed in its section.
+**Which error wins.** Checks run in a fixed order and the first failing one is reported. An attestation through the deployed resolver: EAS's own checks (schema, `refUID` exists, `value`), then the resolver: `EnforcedPause()`, a revert without data if `attestation.data` does not decode as the schema (`abi.decode`), `ProjectNotRegistered`, `UnauthorizedAttester`, `InvalidReadingCount`, `InvalidReadingInterval`, `InvalidReadingsLength`, `InvalidMethod`, `Panic(0x11)` (readings sum), `TimestampOverflow`, `InvalidTimestamps`; for a replacement then `ReplacementProjectMismatch`, `ReplacementPeriodMismatch`. Then the registry (`UnauthorizedResolver` first): `recordAttestation` checks `ProjectNotRegistered`, `WatcherIsSuspended`, `PeriodAlreadyAttested` / `PeriodStartAlreadyAttested` (the start is occupied), `NonSequentialAttestation`, `InvalidPeriod`, `EnergyValueTooLarge`, `ZeroAttestationUid`, `AttestationRecordExists`; `recordReplacement` checks `ReplacementUidEqualsOld`, `AttestationAlreadyReplaced`, `ProjectNotRegistered`, `AttestationNotFound`, `InvalidPeriod`, `EnergyValueTooLarge`, `ZeroAttestationUid`, `AttestationRecordExists`. So resubmitting the exact period of the current tip gives `PeriodAlreadyAttested`, not `NonSequentialAttestation`. `registerProject` checks `WatcherNotRegistered`, `UnauthorizedWatcherOwner`, `WatcherIsSuspended`, `InvalidEnergyType`; `transferWatcherOwnership` checks `WatcherNotRegistered`, `UnauthorizedWatcherOwner`, `ZeroAddress`; `acceptWatcherOwnership` checks `WatcherNotRegistered`, `UnauthorizedPendingWatcherOwner`; `suspendWatcher` checks `OwnableUnauthorizedAccount`, `WatcherNotRegistered`, `WatcherIsSuspended`; `unsuspendWatcher` checks `OwnableUnauthorizedAccount`, `WatcherNotSuspended` (also for an unknown watcher id); `proposeProjectTransfer`, `acceptProjectTransfer` and `cancelProjectTransfer` are listed in [project transfer](#multi-tenant-architecture) (point 8).
 
 `**EnergyRegistry**`
 
@@ -869,11 +883,13 @@ Errors are reverted by the contracts. Integrations and off-chain tooling should 
 | `ZeroAttestationUid()`                                          | v2: `recordAttestation`/`recordReplacement` with a zero new UID (non-standard resolver only) |
 | `AttestationRecordExists(uid)`                                  | v2: the new UID already has a record (UID reuse by a non-standard resolver; EAS UIDs are unique) |
 | `ReplacementUidEqualsOld(uid)`                                  | v2: `recordReplacement` with `newUid == oldUid` (non-standard resolver only)       |
-| `WatcherIsSuspended(watcherId)`                                 | v2: new attestation, `registerProject` or `transferProject` involving a suspended watcher; `suspendWatcher` on a suspended watcher |
+| `WatcherIsSuspended(watcherId)`                                 | v2: new attestation, `registerProject`, `proposeProjectTransfer` or `acceptProjectTransfer` involving a suspended watcher; `suspendWatcher` on a suspended watcher |
 | `WatcherNotSuspended(watcherId)`                                | v2: `unsuspendWatcher` on a watcher that is not suspended                          |
 | `ZeroAddress()`                                                 | v2: `transferWatcherOwnership` / `transferEnergyTypeAdmin` to `address(0)`         |
 | `UnauthorizedPendingWatcherOwner(caller, watcherId)`            | v2: `acceptWatcherOwnership` by an address that is not the pending owner           |
 | `UnauthorizedPendingEnergyTypeAdmin(caller)`                    | v2: `acceptEnergyTypeAdmin` by an address that is not the pending admin            |
+| `NoPendingProjectTransfer(projectId)`                           | v2: `acceptProjectTransfer` / `cancelProjectTransfer` with no pending proposal (also unknown projects on cancel) |
+| `StaleProjectTransfer(projectId)`                               | v2: `acceptProjectTransfer` of a proposal whose source watcher no longer holds the project or is no longer owned by the proposer |
 
 
 `**EnergyAttestationResolver**`
@@ -1026,7 +1042,7 @@ That is the only change watchers make. Watcher IDs, project IDs, attester whitel
 
 ### Type 3 — Registry upgrade (UUPS)
 
-Use this only when the registry's own storage or logic needs to change — new data structures, new on-chain aggregation, bug in registry state management. The **proxy address never changes**, so the subgraph's data source address, all resolver contracts and all SDK address configs stay the same. A subgraph still needs a new version when the upgrade adds events or entities, and integrations must adopt changed behaviour (for v2: the accept step of two-step transfers); see [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md) section 7.
+Use this only when the registry's own storage or logic needs to change — new data structures, new on-chain aggregation, bug in registry state management. The **proxy address never changes**, so the subgraph's data source address, all resolver contracts and all SDK address configs stay the same. A subgraph still needs a new version when the upgrade adds events or entities, and integrations must adopt changed behaviour (for v2: the accept step of two-step transfers, and propose/accept instead of the removed `transferProject`); see [docs/UPGRADE-v2.md](docs/UPGRADE-v2.md) section 7.
 
 ```
                     BEFORE                              AFTER
@@ -1077,12 +1093,13 @@ uint64 private _nextWatcherId;                           // slot 4
 address private _energyTypeAdmin;                        // slot 21
 // v1: uint256[50] private __gap;                        // slots 22–71
 
-// V2 (current): 4 new variables → gap reduced from 50 to 46
+// V2 (current): 5 new variables → gap reduced from 50 to 45
 mapping(bytes32 => AttestationRecord) private _attestationRecords; // slot 22
 mapping(uint64 => bool) private _suspendedWatchers;               // slot 23
 mapping(uint64 => address) private _pendingWatcherOwners;         // slot 24
 address private _pendingEnergyTypeAdmin;                          // slot 25
-uint256[46] private __gap;                                        // slots 26–71
+mapping(uint64 => PendingProjectTransfer) private _pendingProjectTransfers; // slot 26 (2 slots per entry)
+uint256[45] private __gap;                                        // slots 27–71
 ```
 
 Rule: **consumed slots + remaining gap must always equal 50.** `test/RegistryUpgrade.test.ts` diffs the solc storage layout against the v1 baseline (`contracts/test/EnergyRegistryV1.sol`, a test-only copy of the v1 source at `e7f77d0`; step 1 of the upgrade reports whether the deployed implementation runs that code) and runs OpenZeppelin's `validateUpgrade`.
@@ -1108,7 +1125,7 @@ Resolver address       unchanged      new address          unchanged
 
 (*) The registry upgrade itself needs no reindex. The v2 subgraph, however, adds entities and fields, so it must be deployed as a new subgraph version that syncs from scratch from the network's start block (the data source address is unchanged). One request to the blockchain team (whoever deploys and operates the subgraph, i.e. holds `GRAPH_DEPLOY_KEY` of the Studio account) deploys the adapted subgraph and reindexes it; there is nothing to migrate in place.
 
-(**) v2: `transferWatcherOwnership` / `transferEnergyTypeAdmin` now only propose, so integrations that hand over a watcher or the admin role must add `acceptWatcherOwnership` / `acceptEnergyTypeAdmin`. Attesting and every other call are unchanged.
+(**) v2: `transferWatcherOwnership` / `transferEnergyTypeAdmin` now only propose, so integrations that hand over a watcher or the admin role must add `acceptWatcherOwnership` / `acceptEnergyTypeAdmin`. The one-step `transferProject` is removed: use `proposeProjectTransfer` (source owner) and `acceptProjectTransfer` (target owner). Attesting and every other call are unchanged.
 
 ---
 
@@ -1126,7 +1143,7 @@ The Energy Attestation Service subgraph indexes all `EnergyRegistry` events and 
 
 The start blocks are the subgraph's configuration (`subgraph/networks.json`); this repository does not record whether they equal the proxy deployment blocks. An independent indexer should start at the proxy's deployment block: the block of its first `Upgraded` log (emitted by the `ERC1967Proxy` constructor) or of its creation transaction on the explorer.
 
-> The subgraph handles every registry v2 event (`WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`, `EnergyTypeAdminTransferStarted`) and no longer references `EnergyRevoked`. Version label `v0.0.6` (`subgraph/package.json` version `0.0.6`) was never deployed; it ships together with this support, so the label is unchanged. See [Suspension and global totals](#subgraph-suspension).
+> The subgraph handles every registry v2 event (`WatcherSuspended`, `WatcherUnsuspended`, `WatcherOwnershipTransferStarted`, `EnergyTypeAdminTransferStarted`, `ProjectTransferProposed`, `ProjectTransferCancelled`) and no longer references `EnergyRevoked`. Version label `v0.0.6` (`subgraph/package.json` version `0.0.6`) was never deployed; it ships together with this support, so the label is unchanged. See [Suspension and global totals](#subgraph-suspension).
 
 ### Entities
 
@@ -1136,7 +1153,7 @@ The start blocks are the subgraph's configuration (`subgraph/networks.json`); th
 | `Watcher` | Registered watcher with owner, project count, attestation count, and energy totals; `pendingOwner` (null when no proposal is open); `suspended`, `suspendedReason`, `suspendedAt`, `activeSuspension`, `suspensions`; `energyTypeIds` and `generatedByType` (bookkeeping for the suspension rule) |
 | `WatcherSuspension` | One suspension episode (`*At` fields are block timestamps in Unix seconds): `reason`, `suspendedAt`, `suspendedAtBlock`, `suspendedTxHash`, and `unsuspendedAt` / `unsuspendedAtBlock` / `unsuspendedTxHash` (null while active). `id` = `txHash-logIndex` of `WatcherSuspended` |
 | `WatcherEnergyTypeTotal` | Generated Wh of one watcher in one energy type (`id` = `watcherId-energyTypeId`); always current, also while the watcher is suspended |
-| `Project` | Energy project with type, accumulated Wh, and attestation count |
+| `Project` | Energy project with type, accumulated Wh, and attestation count; `pendingTransferTo` / `pendingTransferProposer` of the open transfer proposal (null when none, v2) |
 | `EnergyAttestation` | Individual attestation with readings array, timestamps, and attester |
 | `DailyEnergySnapshot` | Per-project daily aggregates for time-series charts |
 | `EnergyType` | Registered energy generation types (solar_pv, wind_onshore, etc.) |
@@ -1152,7 +1169,7 @@ The start blocks are the subgraph's configuration (`subgraph/networks.json`); th
 - **Implementation in effect.** For any log of the proxy, the implementation in effect is the one named by the last `Upgraded` log of the proxy before it in `(blockNumber, logIndex)` order. Take implementation addresses from these logs (or the EIP-1967 slot), not from a document. To tell whether an implementation is v2-capable, `eth_call` a v2-only view on the **implementation address itself**, e.g. `getPendingEnergyTypeAdmin()`: v2 code answers (it reads the implementation's own, empty storage), v1 code reverts because the function does not exist. To tell which version a **proxy** runs now, make the same call on the proxy (the SDK's integrity check probes `isWatcherSuspended(<the project's watcherId>)` the same way; every registry view returns a default for an unknown id instead of reverting, so any id works). A missing function reverts without data, and clients report it differently (geth: "execution reverted"; Hardhat and anvil: revert data `0x`; Nethermind: "VM execution error." with data `revert`), so do not treat any RPC error (timeout, rate limit, pruned state) as "v1".
 - **Legacy units.** A unit is a v1 (legacy) unit if its UID was introduced (`uid` of `EnergyAttested` or `newUid` of `EnergyReplaced`) while the implementation in effect was not v2-capable; with a single upgrade, that is before the proxy's `Upgraded(<v2 implementation>)` log in `(blockNumber, logIndex)` order. After a rollback to v1 and a later re-upgrade, UIDs introduced during the rollback are legacy too. For UIDs written only through the deployed resolver, being legacy is equivalent to `hasAttestationRecord(uid)` being `false` (records are never deleted), but not in general: a directly authorized resolver that reuses a v1 UID under v2 gives that UID a record (see [Legacy UIDs](docs/UPGRADE-v2.md#legacy-uids)), so classify by the implementation in effect and event order. For a replacement of a legacy unit, `oldEnergyWh` is the caller-supplied value; apply it as emitted, because the on-chain totals did. The subgraph does not classify units at all: it applies `oldEnergyWh` as emitted.
 - **Deregistration** (`ProjectDeregistered`) changes no total on-chain: keep the project's energy and attestations in every total.
-- **Project transfers.** `ProjectTransferred` moves the project's totals from `fromWatcherId` to `toWatcherId` (equal ids: no-op). The registry rejects transfers involving a suspended watcher, so a canonical log never shows one; after a reorg, replay in order from the common ancestor and the suspension state at each log is the right one.
+- **Project transfers.** `ProjectTransferred` (v2: emitted by `acceptProjectTransfer`; v1: by `transferProject`) moves the project's totals from `fromWatcherId` to `toWatcherId` (equal ids: no-op). `ProjectTransferProposed` / `ProjectTransferCancelled` move nothing. The registry rejects proposals and accepts involving a suspended watcher, so a canonical log never shows one; after a reorg, replay in order from the common ancestor and the suspension state at each log is the right one.
 - **Energy type removal.** `EnergyTypeRemoved` only clears the name and blocks new projects of that id; projects keep the numeric id and keep attesting. On-chain there is no per-type total. The subgraph keeps accumulating under the id and only flips `EnergyType.registered`; a re-registration overwrites the name (the history of names is in the events).
 - **UID-rule violations** (see the [For indexers](#trust-model) rule). The on-chain totals already include the offending write, so an indexer that must match the chain applies the events as emitted and flags the project; the rule detects, it does not correct. A consumer that follows replacement chains must stop at a UID it has already seen.
 - **Finality.** The contracts define no confirmation depth; pick one per chain and roll back on reorgs as described in the UID rule.
@@ -1169,12 +1186,14 @@ The registry has no protocol-wide accumulator, so the subgraph's `Protocol` and 
 - **`WatcherUnsuspended`.** Adds the watcher's contribution back, using its figures at that moment (so replacements made while suspended are included).
 - **Ordering.** Events are applied in log order, so suspend / replace / unsuspend in one block or transaction give the same result as in separate blocks. A repeated `WatcherSuspended` (or `WatcherUnsuspended`) for an already suspended (or active) watcher is ignored with a warning.
 - **No negative totals.** `Protocol` and `EnergyType` totals, and also `Watcher.totalGeneratedWh`, `Watcher.totalConsumedWh` and `WatcherEnergyTypeTotal.totalGeneratedWh`, are floored at zero (a warning is logged); this can only trigger if the index is inconsistent.
-- **Self-transfer.** `transferProject(projectId, sameWatcher)` is valid on-chain and changes no figure; the subgraph treats `ProjectTransferred` with equal from/to watchers as a no-op for all totals and counts (`projectCount` included).
-- **`Watcher.attestationCount`** is the sum of `attestationCount` of the watcher's projects (replacements do not count); it moves with a project on `transferProject`.
+- **Self-transfer.** `proposeProjectTransfer(projectId, sameWatcher)` + `acceptProjectTransfer` is valid on-chain and changes no figure; the subgraph treats `ProjectTransferred` with equal from/to watchers as a no-op for all totals and counts (`projectCount` included).
+- **`Watcher.attestationCount`** is the sum of `attestationCount` of the watcher's projects (replacements do not count); it moves with a project on an accepted transfer (`ProjectTransferred`).
 
 ### Ownership proposals (registry v2)
 
 `transferWatcherOwnership` and `transferEnergyTypeAdmin` only propose. `WatcherOwnershipTransferStarted` sets `Watcher.pendingOwner`; `EnergyTypeAdminTransferStarted` sets `Protocol.pendingEnergyTypeAdmin`. A newer proposal overwrites the previous one, exactly as on-chain. `Watcher.owner` / `Protocol.energyTypeAdmin` change, and the pending field is cleared (null), only on the accept events (`WatcherOwnershipTransferred` / `EnergyTypeAdminTransferred`); the `WatcherOwnershipTransfer` history records accepted transfers only. Proposal history is not indexed: only the current `pendingOwner` / `pendingEnergyTypeAdmin` is kept.
+
+Project transfers work the same way: `ProjectTransferProposed` sets `Project.pendingTransferTo` (target watcher) and `Project.pendingTransferProposer`; `ProjectTransferred` (the accept) and `ProjectTransferCancelled` clear both. A proposal that went stale on-chain (the source watcher changed hands; accept reverts `StaleProjectTransfer`) stays visible here exactly as it stays in `getPendingProjectTransfer`: compare `pendingTransferProposer` with the source `Watcher.owner` to tell.
 
 <a id="subgraph-timestamps"></a>
 ### Timestamps and robustness
@@ -1656,7 +1675,7 @@ The suite prints its own count (`npm test` / `npx hardhat test`); it covers:
 **Registry v2 and upgrade safety:**
 
 - Per-UID records, uint192 bound, stored-value subtraction and the legacy fallback; record write guards (empty period, zero UID, UID reuse)
-- Two-step watcher ownership and energy type admin transfers; energy type hygiene
+- Two-step watcher ownership, energy type admin and project transfers (one-step `transferProject` removed); energy type hygiene
 - Watcher suspension matrix (including a project-transfer laundering attempt)
 - v1 → v2 upgrade of a populated proxy: every view unchanged, legacy duplicate/replacement/lookup behavior, storage-layout diff, OpenZeppelin `validateUpgrade`
 - Gas snapshot of v1 vs v2 through the real EAS contracts (`test/Gas.test.ts`)
@@ -1695,7 +1714,7 @@ Quick lookup of available deployment and interaction scripts.
 - **Metadata URI** — only the watcher owner can update the metadata URI; use IPFS for immutable certificate snapshots
 - **Emergency pause** — call `pause()` on the resolver from the resolver owner wallet if a bug is discovered; all attestations and replacements through that resolver are blocked while paused (`EnforcedPause()`); revoking already-replaced attestations stays possible
 - **Watcher suspension** — the registry owner can suspend a misbehaving watcher: new attestations, project registration and project transfers are blocked; replacements, attester management, metadata, deregistration, ownership proposals and their acceptance stay allowed; suspension itself never alters history (replacements can still change the suspended watcher's totals)
-- **Project transfer needs no consent from the target watcher** — the source owner alone moves a project with its totals and per-project attesters (v1 behaviour, kept; see [tenant isolation](#multi-tenant-architecture))
+- **Project transfer needs the target's consent (v2)** — the source owner proposes, the target owner accepts; a proposal goes stale if the source watcher changes hands or loses the project (see [project transfer](#multi-tenant-architecture), point 8)
 - **Registry owner is fully trusted** — its five powers: upgrade the implementation (can rewrite history; the only event is `Upgraded`), authorize any address as a resolver (which can then call `recordAttestation` / `recordReplacement` directly and change any project's totals and current attestations), deauthorize resolvers (halts all attestations), suspend/unsuspend watchers, transfer ownership. Watchers are isolated from each other, not from the owner. Use a multisig behind a timelock for this role (see the [trust model](#trust-model))
 - **Registry address is permanent** — never redeploy the registry; all historical data, accumulators, and event history live behind its proxy. Its implementation can be upgraded (UUPS, owner only, storage-compatible) without moving any state
 - **Resolver is replaceable** — deploy a new resolver, authorize it, register a new schema, notify watchers of the new schema UID
