@@ -1,7 +1,7 @@
 {
   "amoy": {
     "registry": "0x059D4655941204cf6aaC1cF578Aa9dc5D3ed6B39",
-    "registryImpl": "0x1e951f46F74cce1fA0b14ca0FbDB039d944469fB",
+    "registryImpl": "0xFF4D2d15f82330B2f9c41C7CDBa622036d101240",
     "resolver": "0x7DF77a7EA812c731Df67559D0277CCdF7A9eEbc3",
     "deployer": "0x8713fDa9330B0326ee209e680Bd1feF8DA8519f9",
     "schemaUID": "0x4673141c77c3d54962edf6ef7f25a0c62656f9bd08138b4c4f9561413c235435",

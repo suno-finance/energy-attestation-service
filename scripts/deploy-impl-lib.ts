@@ -62,7 +62,7 @@ export function dirtyWarning(commit: string, dirtyFiles: string[]): string {
 
 /** The block-explorer verification command for the implementation (its constructor takes no arguments). */
 export function verifyCommand(networkName: string, implementation: string): string {
-  return `npx hardhat verify --network ${networkName} ${implementation}`;
+  return `npx hardhat verify --network ${networkName} --contract contracts/EnergyRegistry.sol:EnergyRegistry ${implementation}`;
 }
 
 /** Minimal surface of a Hardhat ethers connection used by deployImplementation (lets tests inject one). */

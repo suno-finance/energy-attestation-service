@@ -32,7 +32,7 @@ describe("Deploy-implementation helpers", function () {
 
   it("prints a verify command without constructor arguments", function () {
     expect(verifyCommand("celo", "0x0000000000000000000000000000000000000001")).to.equal(
-      "npx hardhat verify --network celo 0x0000000000000000000000000000000000000001"
+      "npx hardhat verify --network celo --contract contracts/EnergyRegistry.sol:EnergyRegistry 0x0000000000000000000000000000000000000001"
     );
   });
 
@@ -51,7 +51,7 @@ describe("Deploy-implementation helpers", function () {
     const out = lines.join("\n");
     expect(out).to.include(`Source commit   : ${commit}\n`);
     expect(out).to.include(`Implementation  : ${address}`);
-    expect(out).to.include(`npx hardhat verify --network default ${address}`);
+    expect(out).to.include(`npx hardhat verify --network default --contract contracts/EnergyRegistry.sol:EnergyRegistry ${address}`);
     expect(out).to.not.include("WARNING");
 
     // Refusals happen before anything is deployed.

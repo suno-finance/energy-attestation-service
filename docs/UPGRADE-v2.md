@@ -486,7 +486,7 @@ script prints.
    (step 1) do not count. `ALLOW_DIRTY=1` is accepted on Amoy only and prints a warning that the bytecode does not
    match the printed commit; Celo and Polygon refuse it. It deploys `EnergyRegistry` with the repo's compiler settings (solc 0.8.28, optimizer 200 runs, `viaIR`,
    `cancun`; no constructor arguments) and prints the source commit, the implementation address, the deploy
-   transaction and the verify command, `npx hardhat verify --network <network> <implementation>` (needs
+   transaction and the verify command, `npx hardhat verify --network <network> --contract contracts/EnergyRegistry.sol:EnergyRegistry <implementation>` (`--contract` is required: the test fixture `EnergyRegistryV2Release` compiles to the same bytecode; needs
    `ETHERSCAN_API_KEY`). Run that command. It never touches the proxy.
 3. **Dry run** on an in-memory fork — no key is used and nothing is broadcast:
 
