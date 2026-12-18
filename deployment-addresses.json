@@ -10,7 +10,7 @@
   },
   "celo": {
     "registry": "0xA5B5f895091d79d1f099531cDB8cb896F17ec4C1",
-    "registryImpl": "0xaC3781838d7c1304329768E95D4F9FA5BeC18E7B",
+    "registryImpl": "0x3DAA769911204a87A2746B9b6cDf811ADc151704",
     "resolver": "0x5d2f202cAE2D321C5f595baaE359956c3a9Ff02D",
     "deployer": "0x8713fDa9330B0326ee209e680Bd1feF8DA8519f9",
     "eas": "0x72E1d8ccf5299fb36fEfD8CC4394B8ef7e98Af92",
@@ -19,7 +19,7 @@
   },
   "polygon": {
     "registry": "0xA5B5f895091d79d1f099531cDB8cb896F17ec4C1",
-    "registryImpl": "0xaC3781838d7c1304329768E95D4F9FA5BeC18E7B",
+    "registryImpl": "0x3DAA769911204a87A2746B9b6cDf811ADc151704",
     "resolver": "0x5d2f202cAE2D321C5f595baaE359956c3a9Ff02D",
     "deployer": "0x8713fDa9330B0326ee209e680Bd1feF8DA8519f9",
     "schemaUID": "0xb9c136082a935b39c6e276ea137ac489bdc090aac17a116347c7ea90442ef7e0",
