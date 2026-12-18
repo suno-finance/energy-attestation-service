@@ -336,7 +336,7 @@ it is a v2 unit.
 without `--network`, and leave `PRIVATE_KEY_DEPLOYER` / `PRIVATE_KEY_WATCHER` unset (Hardhat resolves those
 configuration variables only for `--network amoy|celo|polygon`, and then both of them, on the connection's first
 request, even if only one signs). With `--network`, the RPC endpoint is fixed in `hardhat.config.ts` (no variable
-overrides it): Amoy `https://polygon-amoy-bor-rpc.publicnode.com` (gas price fixed at 30 gwei), Celo `https://forno.celo.org`,
+overrides it): Amoy `https://polygon-amoy-bor-rpc.publicnode.com`, Celo `https://forno.celo.org`,
 Polygon `https://polygon-bor-rpc.publicnode.com`. To use another endpoint for step 2, change `url` in
 `hardhat.config.ts` locally (step 2 then refuses a dirty tree unless on Amoy with `ALLOW_DIRTY=1`, so commit it or
 deploy from a clean checkout that has it).
