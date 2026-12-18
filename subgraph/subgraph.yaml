@@ -21,6 +21,8 @@ dataSources:
         - EnergyType
         - Watcher
         - WatcherOwnershipTransfer
+        - WatcherEnergyTypeTotal
+        - WatcherSuspension
         - Project
         - EnergyAttestation
         - ProjectAttester
@@ -40,16 +42,28 @@ dataSources:
           handler: handleEnergyTypeRemoved
         - event: EnergyTypeAdminTransferred(indexed address,indexed address)
           handler: handleEnergyTypeAdminTransferred
+        - event: EnergyTypeAdminTransferStarted(indexed address,indexed address)
+          handler: handleEnergyTypeAdminTransferStarted
         - event: WatcherRegistered(indexed uint64,string,indexed address)
           handler: handleWatcherRegistered
         - event: WatcherOwnershipTransferred(indexed uint64,indexed address,indexed address)
           handler: handleWatcherOwnershipTransferred
+        - event: WatcherOwnershipTransferStarted(indexed uint64,indexed address,indexed address)
+          handler: handleWatcherOwnershipTransferStarted
+        - event: WatcherSuspended(indexed uint64,string)
+          handler: handleWatcherSuspended
+        - event: WatcherUnsuspended(indexed uint64)
+          handler: handleWatcherUnsuspended
         - event: ProjectRegistered(indexed uint64,indexed uint64,string,uint8)
           handler: handleProjectRegistered
         - event: ProjectDeregistered(indexed uint64)
           handler: handleProjectDeregistered
         - event: ProjectTransferred(indexed uint64,indexed uint64,indexed uint64)
           handler: handleProjectTransferred
+        - event: ProjectTransferProposed(indexed uint64,indexed uint64,indexed uint64,address)
+          handler: handleProjectTransferProposed
+        - event: ProjectTransferCancelled(indexed uint64,indexed uint64,indexed uint64)
+          handler: handleProjectTransferCancelled
         - event: ProjectMetadataURISet(indexed uint64,string)
           handler: handleProjectMetadataURISet
         - event: AttesterAdded(indexed uint64,indexed address)

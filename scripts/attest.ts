@@ -240,7 +240,7 @@ async function main() {
     if (error.data) {
       try {
         const decoded = registry.interface.parseError(error.data);
-        console.error("\n✗ Attestation reverted in resolver:");
+        console.error("\n✗ Attestation reverted in the registry:");
         console.error(`  Error : ${decoded.name}`);
         console.error(`  Args  : ${JSON.stringify(decoded.args)}`);
       } catch {

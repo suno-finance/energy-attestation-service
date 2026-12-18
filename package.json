@@ -16,7 +16,13 @@
     "verify:amoy": "hardhat verify --network amoy",
     "verify:polygon": "hardhat verify --network polygon",
     "verify:celo": "hardhat verify --network celo",
-    "copy-abi": "cp artifacts/contracts/EnergyRegistry.sol/EnergyRegistry.json subgraph/abis/EnergyRegistry.json"
+    "copy-abi": "node -e \"const fs = require('fs'); const a = JSON.parse(fs.readFileSync('artifacts/contracts/EnergyRegistry.sol/EnergyRegistry.json', 'utf8')); delete a.ast; delete a.metadata; fs.writeFileSync('subgraph/abis/EnergyRegistry.json', JSON.stringify(a, null, 2) + '\\n');\"",
+    "export-abi": "hardhat run scripts/export-abi.ts",
+    "deploy:registry-v2-impl:amoy": "hardhat run scripts/deploy-registry-v2-impl.ts --network amoy",
+    "deploy:registry-v2-impl:celo": "hardhat run scripts/deploy-registry-v2-impl.ts --network celo",
+    "deploy:registry-v2-impl:polygon": "hardhat run scripts/deploy-registry-v2-impl.ts --network polygon",
+    "registry-v2:snapshot": "MODE=snapshot hardhat run scripts/registry-v2-snapshot.ts",
+    "registry-v2:verify": "MODE=verify hardhat run scripts/registry-v2-snapshot.ts"
   },
   "keywords": [
     "ethereum",
@@ -50,6 +56,7 @@
     "@eslint/js": "^10.0.1",
     "@nomicfoundation/hardhat-toolbox-mocha-ethers": "^3.0.3",
     "@nomicfoundation/hardhat-verify": "^3.0.12",
+    "@openzeppelin/hardhat-upgrades": "4.1.0",
     "@types/chai": "^5.2.3",
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.19.15",
@@ -64,8 +71,8 @@
     "typescript-eslint": "^8.57.2"
   },
   "dependencies": {
-    "@ethereum-attestation-service/eas-contracts": "^1.8.0",
-    "@openzeppelin/contracts": "^5.6.1",
+    "@ethereum-attestation-service/eas-contracts": "1.8.0",
+    "@openzeppelin/contracts": "5.6.1",
     "dotenv": "^17.3.1"
   },
   "overrides": {

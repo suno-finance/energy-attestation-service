@@ -2,9 +2,10 @@ import "dotenv/config";
 import { defineConfig, configVariable } from "hardhat/config";
 import hardhatToolboxMochaEthers from "@nomicfoundation/hardhat-toolbox-mocha-ethers";
 import "@nomicfoundation/hardhat-verify";
+import hardhatUpgrades from "@openzeppelin/hardhat-upgrades";
 
 export default defineConfig({
-  plugins: [hardhatToolboxMochaEthers],
+  plugins: [hardhatToolboxMochaEthers, hardhatUpgrades],
   test: {
     mocha: {
       reporter: process.env.CI ? "mocha-junit-reporter" : "spec",

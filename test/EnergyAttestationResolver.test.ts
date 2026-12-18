@@ -325,18 +325,23 @@ describe("EnergyAttestationResolver", function () {
   // ─── Watcher Ownership Transfer ──────────────────────
 
   describe("Watcher Ownership Transfer", function () {
-    it("Should allow watcher owner to transfer ownership", async function () {
+    // Registry v2: ownership transfer is two-step (transferWatcherOwnership proposes,
+    // acceptWatcherOwnership by the pending owner completes it). Adapted from the v1 one-step tests.
+    it("Should allow watcher owner to transfer ownership (propose + accept)", async function () {
       const { networkHelpers } = await hre.network.connect();
       const { registry, watcherOwner, other, watcherId } = await networkHelpers.loadFixture(deployFixture);
       await registry.connect(watcherOwner).transferWatcherOwnership(watcherId, other.address);
+      expect((await registry.getWatcher(watcherId)).owner).to.equal(watcherOwner.address);
+      await registry.connect(other).acceptWatcherOwnership(watcherId);
       const watcher = await registry.getWatcher(watcherId);
       expect(watcher.owner).to.equal(other.address);
     });
 
-    it("Should emit WatcherOwnershipTransferred event", async function () {
+    it("Should emit WatcherOwnershipTransferred event on accept", async function () {
       const { networkHelpers } = await hre.network.connect();
       const { registry, watcherOwner, other, watcherId } = await networkHelpers.loadFixture(deployFixture);
-      await expect(registry.connect(watcherOwner).transferWatcherOwnership(watcherId, other.address))
+      await registry.connect(watcherOwner).transferWatcherOwnership(watcherId, other.address);
+      await expect(registry.connect(other).acceptWatcherOwnership(watcherId))
         .to.emit(registry, "WatcherOwnershipTransferred")
         .withArgs(watcherId, watcherOwner.address, other.address);
     });
@@ -345,6 +350,7 @@ describe("EnergyAttestationResolver", function () {
       const { networkHelpers } = await hre.network.connect();
       const { registry, watcherOwner, other, watcherId } = await networkHelpers.loadFixture(deployFixture);
       await registry.connect(watcherOwner).transferWatcherOwnership(watcherId, other.address);
+      await registry.connect(other).acceptWatcherOwnership(watcherId);
       await registry.connect(other).registerProject(watcherId, "New Project", 1);
     });
 
@@ -490,7 +496,7 @@ describe("EnergyAttestationResolver", function () {
 
   // ─── Project Transfer ─────────────────────────────────
 
-  describe("Project Transfer", function () {
+  describe("Project Transfer (two-step: propose by the source owner, accept by the target owner)", function () {
     it("Should transfer a project to another watcher", async function () {
       const { ethers, networkHelpers } = await hre.network.connect();
       const { registry, watcherOwner, projectId } = await networkHelpers.loadFixture(deployFixture);
@@ -499,7 +505,8 @@ describe("EnergyAttestationResolver", function () {
       await registry.connect(watcherBOwner).registerWatcher("Watcher B");
       const toWatcherId = 2n;
 
-      await registry.connect(watcherOwner).transferProject(projectId, toWatcherId);
+      await registry.connect(watcherOwner).proposeProjectTransfer(projectId, toWatcherId);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
 
       expect(await registry.getProjectWatcherId(projectId)).to.equal(toWatcherId);
     });
@@ -511,7 +518,8 @@ describe("EnergyAttestationResolver", function () {
       await registry.connect(signers[4]).registerWatcher("Watcher B");
       const toWatcherId = 2n;
 
-      await expect(registry.connect(watcherOwner).transferProject(projectId, toWatcherId))
+      await registry.connect(watcherOwner).proposeProjectTransfer(projectId, toWatcherId);
+      await expect(registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n))
         .to.emit(registry, "ProjectTransferred")
         .withArgs(projectId, watcherId, toWatcherId);
     });
@@ -527,7 +535,8 @@ describe("EnergyAttestationResolver", function () {
       expect(await registry.getTotalGeneratedEnergyByWatcher(watcherId)).to.equal(5000n);
       expect(await registry.getTotalGeneratedEnergyByWatcher(toWatcherId)).to.equal(0n);
 
-      await registry.connect(watcherOwner).transferProject(projectId, toWatcherId);
+      await registry.connect(watcherOwner).proposeProjectTransfer(projectId, toWatcherId);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
 
       expect(await registry.getTotalGeneratedEnergyByWatcher(watcherId)).to.equal(0n);
       expect(await registry.getTotalGeneratedEnergyByWatcher(toWatcherId)).to.equal(5000n);
@@ -546,7 +555,8 @@ describe("EnergyAttestationResolver", function () {
       await registry.connect(watcherOwner).addAttester(2, attester.address);
       await attestEnergy(eas, schemaUID, attester, 2, 1000, 2000, 3000n, "manual", 0);
 
-      await registry.connect(watcherOwner).transferProject(2, toWatcherId);
+      await registry.connect(watcherOwner).proposeProjectTransfer(2, toWatcherId);
+      await registry.connect(signers[4]).acceptProjectTransfer(2, 2n);
 
       expect(await registry.getTotalConsumedEnergyByWatcher(watcherId)).to.equal(0n);
       expect(await registry.getTotalConsumedEnergyByWatcher(toWatcherId)).to.equal(3000n);
@@ -559,7 +569,8 @@ describe("EnergyAttestationResolver", function () {
       const watcherBOwner = signers[4];
       await registry.connect(watcherBOwner).registerWatcher("Watcher B");
 
-      await registry.connect(watcherOwner).transferProject(projectId, 2n);
+      await registry.connect(watcherOwner).proposeProjectTransfer(projectId, 2n);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
 
       // New owner can add an attester
       await registry.connect(watcherBOwner).addAttester(projectId, signers[5].address);
@@ -572,7 +583,8 @@ describe("EnergyAttestationResolver", function () {
       const signers = await ethers.getSigners();
       await registry.connect(signers[4]).registerWatcher("Watcher B");
 
-      await registry.connect(watcherOwner).transferProject(projectId, 2n);
+      await registry.connect(watcherOwner).proposeProjectTransfer(projectId, 2n);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
 
       const newProjects = await registry.getWatcherProjects(2n);
       expect(newProjects).to.include(BigInt(projectId));
@@ -581,13 +593,13 @@ describe("EnergyAttestationResolver", function () {
       expect(oldProjects).to.not.include(BigInt(projectId));
     });
 
-    it("Should revert when non-watcher-owner calls transferProject", async function () {
+    it("Should revert when non-watcher-owner calls proposeProjectTransfer", async function () {
       const { ethers, networkHelpers } = await hre.network.connect();
       const { registry, other, projectId } = await networkHelpers.loadFixture(deployFixture);
       const signers = await ethers.getSigners();
       await registry.connect(signers[4]).registerWatcher("Watcher B");
 
-      await expect(registry.connect(other).transferProject(projectId, 2n))
+      await expect(registry.connect(other).proposeProjectTransfer(projectId, 2n))
         .to.be.revertedWithCustomError(registry, "UnauthorizedWatcherOwner");
     });
 
@@ -595,7 +607,7 @@ describe("EnergyAttestationResolver", function () {
       const { networkHelpers } = await hre.network.connect();
       const { registry, watcherOwner, projectId } = await networkHelpers.loadFixture(deployFixture);
 
-      await expect(registry.connect(watcherOwner).transferProject(projectId, 99n))
+      await expect(registry.connect(watcherOwner).proposeProjectTransfer(projectId, 99n))
         .to.be.revertedWithCustomError(registry, "WatcherNotRegistered")
         .withArgs(99);
     });
@@ -607,7 +619,7 @@ describe("EnergyAttestationResolver", function () {
       await registry.connect(signers[4]).registerWatcher("Watcher B");
       await registry.connect(watcherOwner).deregisterProject(projectId);
 
-      await expect(registry.connect(watcherOwner).transferProject(projectId, 2n))
+      await expect(registry.connect(watcherOwner).proposeProjectTransfer(projectId, 2n))
         .to.be.revertedWithCustomError(registry, "ProjectNotRegistered");
     });
 
@@ -618,7 +630,8 @@ describe("EnergyAttestationResolver", function () {
       await registry.connect(signers[4]).registerWatcher("Watcher B");
 
       // Should not revert even with zero energy
-      await registry.connect(watcherOwner).transferProject(projectId, 2n);
+      await registry.connect(watcherOwner).proposeProjectTransfer(projectId, 2n);
+      await registry.connect(signers[4]).acceptProjectTransfer(projectId, 2n);
       expect(await registry.getProjectWatcherId(projectId)).to.equal(2n);
     });
   });
@@ -1746,10 +1759,13 @@ describe("EnergyAttestationResolver", function () {
         .withArgs(99);
     });
 
-    it("Should allow energy type admin to transfer the admin role", async function () {
+    // Registry v2: the admin role moves in two steps (propose, then accept by the pending admin).
+    it("Should allow energy type admin to transfer the admin role (propose + accept)", async function () {
       const { networkHelpers } = await hre.network.connect();
       const { registry, owner, other } = await networkHelpers.loadFixture(deployFixture);
-      await expect(registry.transferEnergyTypeAdmin(other.address))
+      await registry.transferEnergyTypeAdmin(other.address);
+      expect(await registry.getEnergyTypeAdmin()).to.equal(owner.address);
+      await expect(registry.connect(other).acceptEnergyTypeAdmin())
         .to.emit(registry, "EnergyTypeAdminTransferred")
         .withArgs(owner.address, other.address);
       expect(await registry.getEnergyTypeAdmin()).to.equal(other.address);
