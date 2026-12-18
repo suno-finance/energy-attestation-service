@@ -53,7 +53,7 @@ export default defineConfig({
     },
     amoy: {
       type: "http",
-      url: "https://rpc-amoy.polygon.technology",
+      url: "https://polygon-amoy-bor-rpc.publicnode.com",
       chainId: 80002,
       accounts: [configVariable("PRIVATE_KEY_DEPLOYER"), configVariable("PRIVATE_KEY_WATCHER")],
       gasPrice: 30_000_000_000, // 30 gwei — Amoy minimum tip is 25 gwei; bypasses bad EIP-1559 estimation from public RPC
