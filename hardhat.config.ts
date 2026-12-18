@@ -56,7 +56,6 @@ export default defineConfig({
       url: "https://polygon-amoy-bor-rpc.publicnode.com",
       chainId: 80002,
       accounts: [configVariable("PRIVATE_KEY_DEPLOYER"), configVariable("PRIVATE_KEY_WATCHER")],
-      gasPrice: 100_000_000_000, // 100 gwei — Amoy base fee sits at 30 gwei and the minimum tip is 25 gwei, so a fixed price must clear 55 gwei; fixed (legacy) to bypass bad EIP-1559 estimation from public RPC
     },
     polygon: {
       type: "http",
