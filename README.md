@@ -1471,7 +1471,7 @@ RESOLVER_ADDRESS=0x...      # resolver (Supported Networks)
 SCHEMA_UID=0x...            # schema UID (Supported Networks)
 ```
 
-> You do not use the deployer wallet as a watcher/tester against an existing deployment, but `PRIVATE_KEY_DEPLOYER` must still hold a valid private key: `hardhat.config.ts` lists both keys as the network's accounts, and Hardhat resolves both on the first request of a `--network` connection. A throwaway key with no funds is enough; these scripts sign with the watcher key. The RPC endpoints are fixed in `hardhat.config.ts` (Amoy `https://rpc-amoy.polygon.technology`, Celo `https://forno.celo.org`, Polygon `https://polygon-bor-rpc.publicnode.com`).
+> You do not use the deployer wallet as a watcher/tester against an existing deployment, but `PRIVATE_KEY_DEPLOYER` must still hold a valid private key: `hardhat.config.ts` lists both keys as the network's accounts, and Hardhat resolves both on the first request of a `--network` connection. A throwaway key with no funds is enough; these scripts sign with the watcher key. The RPC endpoints are fixed in `hardhat.config.ts` (Amoy `https://polygon-amoy-bor-rpc.publicnode.com`, Celo `https://forno.celo.org`, Polygon `https://polygon-bor-rpc.publicnode.com`).
 
 ### Step B — Register your watcher & project
 
